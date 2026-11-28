@@ -106,8 +106,15 @@ jobs:
             fi
             if [[ $FIXTURE_PG == 18.* ]]; then
               bash tests/timescale-large.sh "$pgconfig"
+              PGIS_HYPERCORE_ROWS=1000000 PGIS_HYPERCORE_REPORT="$RUNNER_TEMP/hypercore.json" bash tests/hypercore.sh "$pgconfig"
             fi
           fi
+      - uses: actions/upload-artifact@v4
+        if: startsWith(matrix.pair.pg, '18.')
+        with:
+          name: hypercore-${{ matrix.runner }}
+          path: ${{ runner.temp }}/hypercore.json
+          if-no-files-found: error
 
   package:
     needs: [verify, timescale]
