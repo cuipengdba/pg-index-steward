@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.20.0'
+VERSION = '3.21.0'
 
 
 class DatabaseError(RuntimeError):
@@ -724,16 +724,17 @@ def defer_job(db, job, reason, policy, attempted=False):
 
 def recheck_blockers(db, cfg, policy):
     jobs = db.rows(f"""SELECT * FROM {SCHEMA}.jobs WHERE state='queued'
-        AND reason IN ('55P03','long_transaction','replication_lag','disk_headroom','53100',
+        AND reason IN ('55P03','long_transaction','replication_lag','disk_headroom',
                        'hypercore_catalog_changed','hypercore_worker_interrupted')
         AND next_attempt_at>clock_timestamp() AND NOT (detail @> '{{"advisory":true}}'::jsonb)
         AND coalesce(blocker_checked_at,updated_at)<clock_timestamp()-interval '1 second'
         ORDER BY coalesce(blocker_checked_at,updated_at),id LIMIT 50""")
+    free_bytes = None
     for job in jobs:
         reason, target = job['reason'], int(job['target'])
         if reason in ('long_transaction', 'replication_lag'):
             guards = protect(db, job)
-            ready = guards['no_long_xact'] and guards['replication_healthy']
+            ready = guards['no_long_xact'] if reason == 'long_transaction' else guards['replication_healthy']
         elif reason in ('hypercore_catalog_changed','hypercore_worker_interrupted'):
             ready = job['detail'].get('hypercore', False)
         elif reason == '55P03':
@@ -756,14 +757,16 @@ def recheck_blockers(db, cfg, policy):
             inventory = timescale_inventory(db, job) if job['detail'].get('timescale') and timescale_supported(db) else None
             bytes_needed = job['detail'].get('active_chunk_bytes') or (inventory['bytes'] if inventory else db.one(f"""SELECT coalesce((SELECT
                 pg_relation_size(oid) FROM pg_class WHERE oid={target}),0) AS bytes""")['bytes'])
-            ready = shutil.disk_usage(cfg['data_directory']).free >= max(policy['min_free_bytes'], bytes_needed * 2)
+            if free_bytes is None:
+                free_bytes = shutil.disk_usage(cfg['data_directory']).free
+            ready = free_bytes >= max(policy['min_free_bytes'], bytes_needed * 2)
         else:
-            # ENOSPC can refer to another volume; partition budgets depend on the next child.
+            # Partition budgets depend on the next child.
             ready = False
         if ready:
             db.execute(f"UPDATE {SCHEMA}.jobs SET next_attempt_at=clock_timestamp(),reason='blocker_cleared',"
                        f"blocker_checks=0,blocker_checked_at=clock_timestamp(),updated_at=clock_timestamp() "
-                       f"WHERE id={job['id']} AND state='queued'")
+                       f"WHERE id={job['id']} AND state='queued' AND reason={literal(reason)}")
             event(db, 'blocker_cleared', job, reason)
         else:
             db.execute(f"UPDATE {SCHEMA}.jobs SET blocker_checks=blocker_checks+1,blocker_checked_at=clock_timestamp() "
@@ -1252,6 +1255,9 @@ def timescale_create(db, job, cfg, policy):
         return False
     existing = fetch_index(db, detail['schema'], detail['index'], target['oid'])
     if existing:
+        if not existing['valid'] and shutil.disk_usage(cfg['data_directory']).free < max(policy['min_free_bytes'], 2 * target['bytes']):
+            defer_job(db, job, 'disk_headroom', policy)
+            return False
         if not existing['valid'] and job['budget_timeouts'] and not timescale_build_budget(db, job, target, cfg, policy):
             return False
         return timescale_reconcile(db, job, existing, policy)

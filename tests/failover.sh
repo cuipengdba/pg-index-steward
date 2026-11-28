@@ -108,6 +108,24 @@ if [[ $mode == timescale ]]; then
         sleep .1
     done
     check "$(sql -c "SELECT EXISTS(SELECT FROM pg_stat_replication WHERE state='streaming' AND replay_lsn IS NOT NULL)")" t
+    lag_job=$(sql -c "UPDATE index_steward.policy SET retry_limit=1; SELECT index_steward.queue_timescale_index('public.events',ARRAY['device']::name[],'brin')")
+    PGHOST="$tmp/standby-sock" sql -c "SELECT pg_wal_replay_pause()" >/dev/null
+    sql -c "SELECT count(pg_logical_emit_message(false,'steward-fixture',repeat('w',1048576))) FROM generate_series(1,72)" >/dev/null
+    cycle
+    check "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$lag_job")" queued:replication_lag
+    check "$(sql -c "SELECT kind FROM index_steward.alerts() WHERE job_id=$lag_job")" retry_threshold
+    PGHOST="$tmp/standby-sock" sql -c "SELECT pg_wal_replay_resume()" >/dev/null
+    caught_up="SELECT EXISTS(SELECT FROM pg_stat_replication WHERE state='streaming' AND pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)<1048576)"
+    for _ in {1..100}; do
+        [[ $(sql -c "$caught_up") == t ]] && break
+        sleep .1
+    done
+    check "$(sql -c "$caught_up")" t
+    sleep 1.1
+    cycle
+    check "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$lag_job")" done:4
+    grep -q 'PG Index Steward .*"event":"blocker_cleared".*"reason":"replication_lag"' "$tmp/primary.log"
+    sql -c "SELECT format('DROP INDEX public.%I',detail->>'index') FROM index_steward.jobs WHERE id=$lag_job" | sql
     if [[ $(sql -c "SELECT count(*) FROM information_schema.columns WHERE table_schema='index_steward' AND table_name='policy' AND column_name='timescale_replica_retirement'") == 1 ]]; then
         cat > "$tmp/services.conf" <<EOF
 [steward_reader]

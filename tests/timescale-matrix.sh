@@ -6,7 +6,7 @@ version=${2:?Provide the installed TimescaleDB version}
 experimental=${3:-OFF}
 bin=$("$cfg" --bindir)
 lib=$("$cfg" --libdir)
-tmp=$(mktemp -d /tmp/pgis-tsmatrix.XXXXXX)
+tmp=$(mktemp -d "${PGIS_DISK_FIXTURE:-/tmp}/pgis-tsmatrix.XXXXXX")
 trap 'rc=$?; if ((rc)); then tail -80 "$tmp/server.log" >&2 || true; fi; "$bin/pg_ctl" -D "$tmp/data" -m fast stop >/dev/null 2>&1 || true; rm -rf -- "$tmp"' EXIT
 "$bin/initdb" -A trust --no-locale -D "$tmp/data" >/dev/null
 mkdir "$tmp/socket"
@@ -72,11 +72,22 @@ worker
 same "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=3")" queued:timescale_rebuild
 worker
 same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=3")" done:4
-sql -c "UPDATE index_steward.policy SET min_free_bytes=9223372036854775807,retry_limit=1; SELECT index_steward.queue_timescale_index('public.matrix_events',ARRAY['reading','ts']::name[])"
+min_free=9223372036854775807
+if [[ -n ${PGIS_DISK_FIXTURE:-} ]]; then
+    # The fixture uses a dedicated volume. Leave enough space for catalog updates.
+    available=$(df -B1 --output=avail "$tmp" | tail -1)
+    fallocate -l "$((available - 24 * 1024 * 1024))" "$tmp/filler"
+    min_free=$((32 * 1024 * 1024))
+fi
+sql -c "UPDATE index_steward.policy SET min_free_bytes=$min_free,retry_limit=1; SELECT index_steward.queue_timescale_index('public.matrix_events',ARRAY['reading','ts']::name[])"
 worker
 same "$(sql -c "SELECT reason FROM index_steward.jobs WHERE id=4")" disk_headroom
 same "$(sql -c "SELECT kind FROM index_steward.alerts() WHERE job_id=4")" retry_threshold
-sql -c "UPDATE index_steward.policy SET min_free_bytes=0"
+if [[ -n ${PGIS_DISK_FIXTURE:-} ]]; then
+    rm -- "$tmp/filler"
+else
+    sql -c "UPDATE index_steward.policy SET min_free_bytes=0"
+fi
 sleep 1.1
 worker
 same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=4")" done:4
