@@ -1246,6 +1246,19 @@ def timescale_definition_indexes(db, job):
         """)
 
 
+def timescale_equivalent_children(db, target, root_index):
+    # Materialize the actual descendants before the TimescaleDB comparator
+    # maps attributes. The planner can otherwise evaluate it on unrelated indexes.
+    return db.rows(f"""WITH children AS MATERIALIZED (
+            SELECT h.inhrelid AS chunk_oid,c.relname AS chunk_name,ci.oid,ci.relname AS name
+            FROM pg_inherits h JOIN pg_class c ON c.oid=h.inhrelid
+            JOIN pg_index i ON i.indrelid=c.oid JOIN pg_class ci ON ci.oid=i.indexrelid
+            WHERE h.inhparent={int(target)} AND i.indislive
+        )
+        SELECT * FROM children
+        WHERE _timescaledb_functions.index_matches(oid,{int(root_index)}::oid)""")
+
+
 def timescale_coverage(db, job):
     detail = job['detail']
     if timescale_mode(db) == 'definition':
@@ -1338,11 +1351,7 @@ def timescale_reconcile(db, job, index, policy):
             update_job(db, job, 'failed', 'Index changed before cleanup', 'timescale_existing_index')
             return True
         if definition_mode:
-            matches = db.rows(f"""SELECT h.inhrelid AS chunk_oid,c.relname AS chunk_name,ci.relname AS name
-                FROM pg_inherits h JOIN pg_class c ON c.oid=h.inhrelid
-                JOIN pg_index i ON i.indrelid=c.oid JOIN pg_class ci ON ci.oid=i.indexrelid
-                WHERE h.inhparent={job['target']} AND i.indislive
-                AND _timescaledb_functions.index_matches(ci.oid,{index['oid']}::oid)""")
+            matches = timescale_equivalent_children(db, job['target'], index['oid'])
             # DROP INDEX uses the same equivalence test. Every possible match must be ours.
             if (not detail.get('definition_cleanup') or len({r['chunk_oid'] for r in matches}) != len(matches)
                     or any(r['name'] != r['chunk_name'] + '_' + detail['index'] for r in matches)):
@@ -1618,9 +1627,7 @@ def retire_timescale_index(db, job, guards, policy):
         usage = timescale_usage(db, build, index) if index else None
         if usage and mode == 'definition':
             # Use the same definition comparison as TimescaleDB's DROP INDEX hook.
-            mapped = db.rows(f"""SELECT i.indexrelid AS oid FROM pg_index i JOIN pg_inherits h ON h.inhrelid=i.indrelid
-                WHERE h.inhparent={build['target']} AND i.indislive
-                  AND _timescaledb_functions.index_matches(i.indexrelid,{index['oid']}::oid)""")
+            mapped = timescale_equivalent_children(db, build['target'], index['oid'])
             if {str(r['oid']) for r in mapped} != {str(r[0]) for r in usage['snapshot']['objects'] if str(r[0]) != str(index['oid'])}:
                 usage = None
         evidence = db.one(f"""SELECT snapshot FROM {SCHEMA}.timescale_usage WHERE build_job={detail['build_job']}
