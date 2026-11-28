@@ -14,7 +14,9 @@
 
 四种查询结果一致。总表空间由 579,911,680 字节增至 590,053,376 字节，增幅约 1.75%。分组计数和最近值同时受缓存状态、数据分布与其他并发查询影响。插入用例测量语句耗时，事务随后回滚。
 
-运行 `PGIS_HYPERCORE_ROWS=10000000 PGIS_HYPERCORE_REPORT=/tmp/hypercore.json bash tests/hypercore.sh /path/to/isolated/pg_config` 可复测。将行数设为 `1000000` 可复测百万行样本。报告含四种原 SQL 的结果摘要、冷启动与并发计划、读块、延迟原始数据和空间变化。双架构 GitHub CI 保存百万行 JSON。
+PG16.16 的百万行均匀分布样本中，热缓存等值 P95 从 162.285 ms 降至 121.532 ms，范围 P95 从 110.976 ms 增至 147.704 ms。分组和最近值查询也分别增加约 4% 和 25%。十次重启采样中，等值和范围执行 P95 分别从 275.722 ms 降至 215.519 ms、从 501.063 ms 降至 108.492 ms。不同查询、数据分布和缓存状态的收益幅度各异。
+
+运行 `PGIS_HYPERCORE_ROWS=10000000 PGIS_HYPERCORE_REPORT=/tmp/hypercore.json bash tests/hypercore.sh /path/to/isolated/pg_config` 可复测。将行数设为 `1000000` 可复测百万行样本。`PGIS_HYPERCORE_DISTRIBUTION=uniform` 切换成均匀分布，`PGIS_HYPERCORE_COLD_RESTARTS=10` 重复测量重启后执行时间并计算 P95。报告含四种原 SQL 的结果摘要、冷启动与并发计划、读块、延迟原始数据和空间变化。双架构 GitHub CI 保存百万行 JSON。
 
 ## 大超表
 

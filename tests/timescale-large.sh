@@ -8,7 +8,11 @@ lib=$("$cfg" --libdir)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pgis-large.XXXXXX")
 cleanup() {
     rc=$?
-    if ((rc)); then tail -60 "$tmp/server.log" >&2 || true; fi
+    if ((rc)); then
+        grep 'PG Index Steward' "$tmp/server.log" | tail -40 >&2 || true
+        sql -c "SELECT id,state,reason,message,detail->'build_estimate' FROM index_steward.jobs ORDER BY id" >&2 || true
+        tail -30 "$tmp/server.log" >&2 || true
+    fi
     "$bin/pg_ctl" -D "$tmp/data" -m fast stop >/dev/null 2>&1 || true
     rm -rf -- "$tmp"
 }
@@ -86,7 +90,7 @@ same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$small")" done
 same "$(sql -c "SELECT count(*) FROM public.large_events")" "$((128*rows_per_chunk))"
 interrupt_at() {
     local position=$1 keys=$2 method=$3 restart=$4 interrupted chunk lock_pid lock_input lock_output
-    local worker_pid victims victim index found expected
+    local worker_pid victims victim index found expected state retry deadline
     interrupted=$(sql -c "SELECT index_steward.queue_timescale_index('public.large_events',$keys,'$method')")
     chunk=$(sql -c "SELECT c FROM show_chunks('public.large_events') c ORDER BY c::oid OFFSET $position LIMIT 1")
     coproc locker { sql; }
@@ -119,9 +123,20 @@ interrupt_at() {
     if [[ $restart == restart ]]; then
     "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
     fi
-    worker
-    worker
+    deadline=$((SECONDS+1200))
+    while ((SECONDS < deadline)); do
+        worker
+        state=$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$interrupted")
+        if [[ $state == done ]]; then break; fi
+        same "$state" queued
+        retry=$(sql -c "SELECT CASE WHEN isfinite(next_attempt_at) THEN
+                   greatest(0,ceil(extract(epoch FROM next_attempt_at-clock_timestamp())))::integer
+                   ELSE 0 END FROM index_steward.jobs WHERE id=$interrupted")
+        if ((retry > 10)); then retry=10; fi
+        if ((retry > 0)); then sleep "$retry"; fi
+    done
     same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$interrupted")" done:128
+    sql -c "SELECT 'cleanup budget seconds='||(detail->>'cleanup_budget_seconds') FROM index_steward.jobs WHERE id=$interrupted"
     printf 'Recovered job %s after %s committed child indexes\n' "$interrupted" "$found"
 }
 

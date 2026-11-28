@@ -250,13 +250,17 @@ sql -c "UPDATE index_steward.policy SET allowed_tables=NULL,hypercore_auto=false
 
 if [[ -n ${PGIS_HYPERCORE_ROWS:-} ]]; then
     [[ $PGIS_HYPERCORE_ROWS =~ ^[1-9][0-9]*$ ]]
-    sql -v rows="$PGIS_HYPERCORE_ROWS" <<'SQL'
+    distribution=${PGIS_HYPERCORE_DISTRIBUTION:-skewed}
+    restarts=${PGIS_HYPERCORE_COLD_RESTARTS:-1}
+    [[ $distribution == skewed || $distribution == uniform ]]
+    [[ $restarts =~ ^([1-9]|1[0-9]|20)$ ]]
+    sql -v rows="$PGIS_HYPERCORE_ROWS" -v distribution="$distribution" <<'SQL'
 CREATE TABLE public.scale_events(ts timestamptz NOT NULL,device int NOT NULL,reading int NOT NULL,payload text);
 SELECT create_hypertable('public.scale_events','ts',chunk_time_interval=>interval '1 day');
 ALTER TABLE public.scale_events SET (timescaledb.enable_columnstore=true,timescaledb.orderby='ts');
 INSERT INTO public.scale_events
 SELECT '2025-01-01 UTC'::timestamptz+(i%16)*interval '1 day'+i*interval '1 millisecond',
-       CASE WHEN i%5=0 THEN i%128 ELSE 1 END, i::int, md5(i::text)
+       CASE WHEN :'distribution'='uniform' OR i%5=0 THEN i%128 ELSE 1 END, i::int, md5(i::text)
 FROM generate_series(1,:rows) i;
 SELECT compress_chunk(c) FROM show_chunks('public.scale_events',older_than=>'2025-01-13 UTC'::timestamptz) c;
 ANALYZE public.scale_events;
@@ -266,8 +270,12 @@ SQL
     same "$(sql -c "SELECT count(*) FROM index_steward.timescale_storage('public.scale_events') WHERE storage='rowstore'")" 4
     before_bytes=$(sql -c "SELECT hypertable_size('public.scale_events')")
     scale_measure() {
-        "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
-        python3 "$root/tests/hypercore-scale.py" "$root/bin/pg-index-steward" "$lib/libpq.so.5" "$1" "$tmp/scale-$1-cold.json" cold
+        local stage=$1 pass
+        for ((pass=1; pass<=restarts; pass++)); do
+            "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
+            python3 "$root/tests/hypercore-scale.py" "$root/bin/pg-index-steward" "$lib/libpq.so.5" \
+                "$stage" "$tmp/scale-$stage-cold-$pass.json" cold
+        done
         python3 "$root/tests/hypercore-scale.py" "$root/bin/pg-index-steward" "$lib/libpq.so.5" "$1" "$tmp/scale-$1.json" warm
     }
     scale_measure before
@@ -278,8 +286,9 @@ SQL
     same "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$rebuild")" done:12
     after_bytes=$(sql -c "SELECT hypertable_size('public.scale_events')")
     scale_measure after
-    python3 - "$tmp" "$PGIS_HYPERCORE_ROWS" "$before_bytes" "$after_bytes" <<'PY'
+    python3 - "$tmp" "$PGIS_HYPERCORE_ROWS" "$before_bytes" "$after_bytes" "$distribution" <<'PY'
 import json
+import math
 import os
 import pathlib
 import sys
@@ -292,11 +301,17 @@ for label, sample in before['samples'].items():
 print('Mixed-storage insert P95 (rolled back): '
       f"{before['rolled_back_insert_p95_ms']:.3f} -> {after['rolled_back_insert_p95_ms']:.3f} ms")
 print(f'Total relation bytes: {sys.argv[3]} -> {sys.argv[4]}')
-cold = [json.loads((directory / f'scale-{stage}-cold.json').read_text()) for stage in ('before', 'after')]
+cold = [json.loads(path.read_text()) for path in sorted(directory.glob('scale-*-cold-*.json'))]
 for run in cold:
     for label, sample in run['samples'].items():
         assert sample['result'] == before['samples'][label]['result'], label
-report = {'rows': int(sys.argv[2]), 'rowstore_chunks': 4, 'columnstore_chunks': 12,
+for label in before['samples']:
+    values = [sorted(run['samples'][label]['plan']['Execution Time'] for run in cold if run['stage'] == stage)
+              for stage in ('before', 'after')]
+    if len(values[0]) > 1:
+        first, last = (a[math.ceil(.95 * len(a)) - 1] for a in values)
+        print(f'{label}: post-restart execution P95 {first:.3f} -> {last:.3f} ms ({len(values[0])} restarts)')
+report = {'rows': int(sys.argv[2]), 'distribution': sys.argv[5], 'rowstore_chunks': 4, 'columnstore_chunks': 12,
           'before_bytes': int(sys.argv[3]), 'after_bytes': int(sys.argv[4]), 'runs': [before, after, *cold]}
 destination = os.environ.get('PGIS_HYPERCORE_REPORT')
 if destination:
