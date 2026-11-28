@@ -1,0 +1,45 @@
+name: Check upstream PG19 support
+
+on:
+  schedule:
+    - cron: '23 4 * * 1,4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.probe.outputs.version }}
+      supported: ${{ steps.probe.outputs.supported }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check latest TimescaleDB stable build requirements
+        id: probe
+        run: bash scripts/check-timescale-pg19.sh
+
+  qualify:
+    needs: upstream
+    if: needs.upstream.outputs.supported == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      TS_VERSION: ${{ needs.upstream.outputs.version }}
+      PGIS_TEST_PG19_CANDIDATE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the standard PG19 combination
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bison flex liblz4-dev libzstd-dev
+          bash scripts/build-timescale-fixture.sh /tmp/pgis-pg19 19.0 "$TS_VERSION" OFF
+          make PG_CONFIG=/tmp/pgis-pg19/bin/pg_config install
+      - name: Verify upgrade and build in the isolated candidate matrix
+        run: |
+          bash tests/timescale-matrix.sh /tmp/pgis-pg19/bin/pg_config "$TS_VERSION" OFF
+          bash tests/timescale-large.sh /tmp/pgis-pg19/bin/pg_config

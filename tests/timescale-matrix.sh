@@ -27,7 +27,8 @@ same() { [[ $1 == "$2" ]] || { printf 'expected %s, got %s\n' "$2" "$1" >&2; exi
 sql <<'SQL'
 CREATE EXTENSION timescaledb;
 CREATE EXTENSION pg_stat_statements;
-CREATE EXTENSION pg_index_steward;
+CREATE EXTENSION pg_index_steward VERSION '3.20.0';
+ALTER EXTENSION pg_index_steward UPDATE;
 CREATE TABLE public.matrix_events(ts timestamptz NOT NULL, device integer NOT NULL, reading integer NOT NULL, payload text);
 SELECT create_hypertable('public.matrix_events','ts',chunk_time_interval=>interval '1 day');
 INSERT INTO public.matrix_events SELECT '2026-01-01 UTC'::timestamptz + i*interval '30 seconds',
@@ -36,6 +37,10 @@ ANALYZE public.matrix_events;
 UPDATE index_steward.policy SET min_free_bytes=0,ddl_per_cycle=2;
 SQL
 same "$(sql -c "SELECT extversion FROM pg_extension WHERE extname='timescaledb'")" "$version"
+if [[ ${PGIS_TEST_PG19_CANDIDATE:-0} == 1 ]]; then
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    sql -c "INSERT INTO index_steward.timescale_compatibility VALUES (19,'$version','definition',false) ON CONFLICT DO NOTHING"
+fi
 if [[ $experimental == ON ]]; then
     same "$(sql -c "SELECT support||':'||execution_enabled FROM index_steward.timescale_pair_status()")" experimental:false
     sql -c "UPDATE index_steward.policy SET timescale_experimental=true"

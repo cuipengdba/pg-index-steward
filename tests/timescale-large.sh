@@ -60,6 +60,10 @@ SELECT create_hypertable('public.small_events','ts');
 INSERT INTO public.small_events VALUES ('2025-01-01',1,1);
 UPDATE index_steward.policy SET min_free_bytes=0,timescale_build_mib_per_second=:rate;
 SQL
+if [[ ${PGIS_TEST_PG19_CANDIDATE:-0} == 1 ]]; then
+    sql -c "INSERT INTO index_steward.timescale_compatibility
+        SELECT 19,extversion,'definition',false FROM pg_extension WHERE extname='timescaledb' ON CONFLICT DO NOTHING"
+fi
 if [[ $size == full ]]; then
     same "$(sql -c "SELECT sum(pg_relation_size(c))>=10::bigint*1024*1024*1024 AND count(*)=128 FROM show_chunks('public.large_events') c")" t
 fi
