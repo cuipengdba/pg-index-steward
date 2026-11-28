@@ -123,6 +123,17 @@ interrupt_at() {
     if [[ $restart == restart ]]; then
     "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
     fi
+    if [[ $size == smoke && $position == 0 && ${PGIS_TEST_INTERRUPTION_PHASES:-first} == all ]]; then
+        sql <<'SQL'
+CREATE FUNCTION public.slow_fixture_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_sleep(15.2);
+END
+$$;
+CREATE EVENT TRIGGER slow_fixture_drop ON sql_drop WHEN TAG IN ('DROP INDEX')
+    EXECUTE FUNCTION public.slow_fixture_drop();
+SQL
+    fi
     deadline=$((SECONDS+1200))
     while ((SECONDS < deadline)); do
         worker
@@ -136,6 +147,11 @@ interrupt_at() {
         if ((retry > 0)); then sleep "$retry"; fi
     done
     same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$interrupted")" done:128
+    if [[ $size == smoke && $position == 0 && ${PGIS_TEST_INTERRUPTION_PHASES:-first} == all ]]; then
+        grep -q 'timescale_cleanup_timeout' "$tmp/server.log"
+        same "$(sql -c "SELECT (detail->>'cleanup_budget_seconds')::int>=30 FROM index_steward.jobs WHERE id=$interrupted")" t
+        sql -c 'DROP EVENT TRIGGER slow_fixture_drop'
+    fi
     sql -c "SELECT 'cleanup budget seconds='||(detail->>'cleanup_budget_seconds') FROM index_steward.jobs WHERE id=$interrupted"
     printf 'Recovered job %s after %s committed child indexes\n' "$interrupted" "$found"
 }
