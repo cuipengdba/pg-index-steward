@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.26.0'
+VERSION = '3.27.0'
 
 
 class DatabaseError(RuntimeError):
@@ -225,6 +225,7 @@ def record_diagnostics(db, qstats, deltas):
         wait = waits.get((delta['userid'], delta['queryid']), {}) if delta['toplevel'] else {}
         dimensions = {'planning_observed': delta['plans'] > 0,
                       'shared_read_ms': delta['shared_read_ms'] if io_tracking else None,
+                      'wal_bytes': delta['wal_bytes'],
                       'period_seconds': delta['period_seconds'], 'wait_types': wait,
                       'wait_samples': sum(wait.values())}
         tables = {(s['schema'], s['table']) for s in shape if not s.get('advisory')}
@@ -819,6 +820,8 @@ def ddl_budget(db, policy, job):
         enabled = enabled and current and current['hypercore_changes']
         if job['detail'].get('source') == 'hypercore_workload':
             enabled = enabled and current['hypercore_auto'] and current['allowed_tables']
+        if job['detail'].get('source') == 'hypercore_auto_rollback':
+            enabled = enabled and current['hypercore_auto_rollback'] and current['allowed_tables']
     if (not current or current['paused'] or seconds < MIN_DDL_WINDOW_SECONDS or
             not enabled or not allowed_by_policy(job, current) or not rollout_allows(job, current)):
         defer_job(db, job, 'window_or_policy_changed', policy)
@@ -1594,7 +1597,7 @@ def hypercore_rebuild(db, job, cfg, budget, policy):
     detail = job['detail']
     table = relation(detail['schema'], detail['table'])
     parent = int(job['target'])
-    rollback = detail.get('step') == 'layout_restore'
+    rollback = detail.get('step') in ('layout_restore', 'sparse_restore')
     layout = detail.get('step') in ('layout_rebuild', 'layout_restore')
     desired = detail['after']
     mismatch = f"v.index IS DISTINCT FROM {json_value(desired['sparse_indexes'])}"
@@ -1616,7 +1619,7 @@ def hypercore_rebuild(db, job, cfg, budget, policy):
     if layout:
         bytes_required = f'greatest({bytes_required},coalesce(sizes.rowstore_bytes,0),pg_total_relation_size(c.oid))'
     chunk = db.one(f"""SELECT c.oid,n.nspname AS schema_name,c.relname AS chunk_name,
-        {bytes_required} AS bytes, c.relfilenode
+        {bytes_required} AS bytes, pg_total_relation_size(s.compress_relid) AS storage_bytes, c.relfilenode
         FROM timescaledb_information.chunk_columnstore_settings v
         JOIN pg_class c ON c.oid=v.chunk JOIN pg_namespace n ON n.oid=c.relnamespace
         JOIN _timescaledb_catalog.compression_settings s ON s.relid=c.oid
@@ -1677,11 +1680,15 @@ def hypercore_rebuild(db, job, cfg, budget, policy):
             detail=jsonb_set(detail-ARRAY['active_chunk','active_chunk_bytes'],'{{completed_chunks}}',
                              (detail->'completed_chunks')||to_jsonb({chunk['oid']}::oid))
             WHERE id={job['id']}""")
-        if layout and not rollback and not detail.get('completed_chunks') and detail.get('baseline'):
+        if not rollback and not detail.get('completed_chunks') and detail.get('baseline'):
             db.execute(f"""INSERT INTO {SCHEMA}.verdicts(job_id,index_oid,index_fingerprint,baseline,indexed_at)
                 VALUES ({job['id']},{parent},'hypercore',{json_value(detail['baseline'])},clock_timestamp())
                 ON CONFLICT(job_id) DO NOTHING""")
-            db.execute(f"UPDATE {SCHEMA}.jobs SET reason='hypercore_observing',next_attempt_at='infinity' WHERE id={job['id']}")
+            db.execute(f"""UPDATE {SCHEMA}.jobs SET reason='hypercore_observing',next_attempt_at='infinity',
+                detail=detail||jsonb_build_object('canary_bytes_before',{chunk['storage_bytes']}::bigint,'canary_bytes_after',
+                    (SELECT pg_total_relation_size(s.compress_relid)
+                     FROM _timescaledb_catalog.compression_settings s WHERE s.relid={chunk['oid']}))
+                WHERE id={job['id']}""")
         db.execute('COMMIT')
         event(db, 'step_completed', job, 'hypercore_chunk_complete')
     except DatabaseError as error:
@@ -1707,33 +1714,39 @@ def hypercore_configure(db, job, cfg, policy):
     budget = ddl_budget(db, policy, job)
     if not budget:
         return False
-    if detail.get('step') in ('rebuild', 'layout_rebuild', 'layout_restore'):
+    if detail.get('step') in ('rebuild', 'layout_rebuild', 'layout_restore', 'sparse_restore'):
         return hypercore_rebuild(db, job, cfg, budget, policy)
     table = relation(detail['schema'], detail['table'])
-    rollback = detail.get('step') == 'layout_rollback'
+    rollback = detail.get('step') in ('layout_rollback', 'sparse_rollback')
     layout = detail.get('step') in ('layout','layout_rollback')
+    rebuild = layout or rollback or detail.get('source') == 'hypercore_workload'
     baseline = []
-    if rollback:
+    if rollback and not layout:
+        alter = 'RESET (timescaledb.compress_index)'
+    elif rollback:
         restore = detail['restore']
         options = (f"timescaledb.segmentby={ddl_value(restore['segmentby'] or '')},"
                    f"timescaledb.orderby={ddl_value(restore['orderby'])}")
     elif layout:
         options = (f"timescaledb.segmentby={ddl_value(identifier(detail['segmentby']))},"
                    f"timescaledb.orderby={ddl_value(identifier(detail['orderby']))}")
-        if policy['hypercore_validate_batches']:
-            baseline = db.rows(f"""SELECT userid,queryid,toplevel,calls,elapsed_ms AS elapsed,
-                shared_blocks AS hits,0 AS reads,extract(epoch FROM sampled_at)::float8 AS sampled_epoch,
-                (dimensions->>'period_seconds')::float8 AS period_seconds
-                FROM {SCHEMA}.query_diagnostics WHERE sampled_at>=now()-interval '24 hours' AND calls>=20
-                  AND (dimensions->'relation'->>'schema_name')={literal(detail['schema'])}
-                  AND (dimensions->'relation'->>'table_name')={literal(detail['table'])}
-                ORDER BY elapsed_ms DESC LIMIT 4""")
-            if not baseline:
-                defer_job(db, job, 'hypercore_waiting_baseline', policy)
-                return False
     else:
         sparse = f"bloom({identifier(detail['bloom'])}), minmax({identifier(detail['minmax'])})"
         options = f'timescaledb.compress_index={ddl_value(sparse)}'
+    if layout or not rollback:
+        alter = f'SET ({options})'
+    if rebuild and not rollback and policy['hypercore_validate_batches']:
+        baseline = db.rows(f"""SELECT userid,queryid,toplevel,calls,elapsed_ms AS elapsed,
+            shared_blocks AS hits,0 AS reads,extract(epoch FROM sampled_at)::float8 AS sampled_epoch,
+            (dimensions->>'period_seconds')::float8 AS period_seconds,
+            coalesce((dimensions->>'wal_bytes')::bigint,0) AS wal_bytes
+            FROM {SCHEMA}.query_diagnostics WHERE sampled_at>=now()-interval '24 hours' AND calls>=20
+              AND (dimensions->'relation'->>'schema_name')={literal(detail['schema'])}
+              AND (dimensions->'relation'->>'table_name')={literal(detail['table'])}
+            ORDER BY elapsed_ms DESC LIMIT 4""")
+        if not baseline:
+            defer_job(db, job, 'hypercore_waiting_baseline', policy)
+            return False
     update_job(db, job, 'running', 'Applying columnstore settings', 'hypercore_layout' if layout else 'hypercore_sparse')
     try:
         db.execute('BEGIN')
@@ -1746,20 +1759,19 @@ def hypercore_configure(db, job, cfg, policy):
             update_job(db, job, 'cancelled', 'Hypertable layout changed before applying settings', 'hypercore_identity')
             return True
         # Preserve existing explicit sparse definitions, including composite definitions.
-        if not layout and any(entry.get('source') == 'config' for entry in (before.get('sparse_indexes') or [])):
+        if not layout and not rollback and any(entry.get('source') == 'config' for entry in (before.get('sparse_indexes') or [])):
             db.execute('ROLLBACK')
             update_job(db, job, 'cancelled', 'Existing sparse definitions require manual review', 'hypercore_existing_sparse')
             return True
-        db.execute(f"ALTER TABLE {table} SET ({options})")
+        db.execute(f"ALTER TABLE {table} {alter}")
         after = db.one(f"SELECT {SCHEMA}.hypercore_settings({job['target']}::regclass) AS config")['config']
         if rollback and after != detail['restore']:
             db.execute('ROLLBACK')
             update_job(db, job, 'failed', 'Restored columnstore configuration did not match the saved configuration', 'hypercore_restore_review')
             return True
         progress = {'after': after}
-        rebuild = layout or detail.get('source') == 'hypercore_workload'
         if rebuild:
-            step = ('layout_restore' if rollback else 'layout_rebuild') if layout else 'rebuild'
+            step = ('layout_restore' if layout else 'sparse_restore') if rollback else ('layout_rebuild' if layout else 'rebuild')
             progress.update(step=step, completed_chunks=[], baseline=baseline)
         db.execute(f"UPDATE {SCHEMA}.jobs SET detail=detail||{json_value(progress)} WHERE id={job['id']}")
         if rebuild:
@@ -1933,15 +1945,18 @@ def drop_index(db, job, cfg, guards, remaining, policy):
 
 def measure(db, deltas, policy):
     lookup = {(x['userid'], x['queryid'], x['toplevel']): x for x in deltas}
-    for row in db.rows(f"SELECT v.*,extract(epoch FROM indexed_at)::float8 AS indexed_epoch FROM {SCHEMA}.verdicts v "
-                       "WHERE state='observing' AND baseline<>'[]'::jsonb ORDER BY updated_at,job_id LIMIT 30"):
+    for row in db.rows(f"""SELECT v.*,j.detail AS job_detail,extract(epoch FROM v.indexed_at)::float8 AS indexed_epoch
+                       FROM {SCHEMA}.verdicts v JOIN {SCHEMA}.jobs j ON j.id=v.job_id
+                       WHERE v.state='observing' AND v.baseline<>'[]'::jsonb ORDER BY v.updated_at,v.job_id LIMIT 30"""):
         baseline = row['baseline']
         history = row['observations']
         cutoff = row['indexed_epoch'] or 0
         for item in baseline:
             k = item['userid'], item['queryid'], item['toplevel']
             sample = lookup.get(k)
-            if sample and sample['sampled_epoch'] - sample['period_seconds'] >= cutoff:
+            if (sample and sample['sampled_epoch'] - sample['period_seconds'] >= cutoff and
+                    not any((x['userid'],x['queryid'],x['toplevel'],x['sampled_epoch']) ==
+                            (*k,sample['sampled_epoch']) for x in history)):
                 history.append({name: sample[name] for name in ('userid','queryid','toplevel','calls','elapsed','reads','hits','wal_bytes',
                                                                  'sampled_epoch','period_seconds')})
         results = []
@@ -1965,10 +1980,14 @@ def measure(db, deltas, policy):
                 blocks_old = (item['hits'] + item['reads']) / item['calls']
                 blocks_new = sum(x['hits'] + x['reads'] for x in selected) / calls
                 persistent = sum(x['elapsed'] / x['calls'] >= original * 1.5 for x in selected) >= 3
-                strong_regression.append(persistent and ratio >= 2 and blocks_old > 0 and blocks_new >= blocks_old * 1.5)
+                old_wal = item.get('wal_bytes', 0) / item['calls']
+                wal_regression = old_wal > 0 and sum(
+                    x.get('wal_bytes', 0) / x['calls'] >= old_wal * 1.5 for x in selected) >= 3
+                strong_regression.append(persistent and ratio >= 2 and (
+                    (blocks_old > 0 and blocks_new >= blocks_old * 1.5) or wal_regression))
                 result = {'queryid': item['queryid'], 'mean_ratio': ratio, 'calls': calls,
                           'mean_blocks_before': blocks_old, 'mean_blocks_after': blocks_new,
-                          'wal_bytes_per_call_before': item.get('wal_bytes', 0) / item['calls'],
+                          'wal_bytes_per_call_before': old_wal,
                           'wal_bytes_per_call_after': sum(x.get('wal_bytes', 0) for x in selected) / calls}
                 if item.get('sampled_epoch') and all(x.get('sampled_epoch') for x in selected):
                     for name, stamp in [('baseline',item['sampled_epoch']),('observed',selected[-1]['sampled_epoch'])]:
@@ -1981,25 +2000,59 @@ def measure(db, deltas, policy):
         state = 'insufficient_data' if cutoff and time.time() - cutoff > 30 * 86400 else 'observing'
         if results and len(results) == len(baseline):
             state = 'regression_review' if max(results) > 1.20 else ('improved' if max(results) <= 0.80 else 'mixed')
+        hypercore = row['index_fingerprint'] == 'hypercore'
+        if hypercore:
+            detail = row['job_detail']
+            growth_budget = policy.get('hypercore_max_chunk_growth_percent', 25)
+            bytes_before = detail.get('canary_bytes_before')
+            bytes_after = detail.get('canary_bytes_after')
+            space_known = bytes_before is not None and bytes_before > 0 and bytes_after is not None
+            over_space = space_known and bytes_after > bytes_before * (1 + growth_budget / 100)
+            ready = len(results) == len(baseline)
+            sustained_regression = ready and (any(strong_regression) or over_space)
+            accepted = ready and space_known and not over_space and max(results) <= 1.05 and all(
+                item['mean_blocks_after'] <= item['mean_blocks_before'] * 1.10
+                and item['wal_bytes_per_call_after'] <= item['wal_bytes_per_call_before'] * 1.10
+                for item in comparison)
+            if sustained_regression:
+                state = 'regression_review'
+            elif not accepted:
+                state = 'insufficient_data' if cutoff and time.time() - cutoff > 30 * 86400 else 'observing'
+            db.execute(f"""WITH recorded AS (
+                 UPDATE {SCHEMA}.verdicts SET observations={json_value(history[-300:])},
+                 comparison={json_value(comparison)},state={literal(state)},updated_at=clock_timestamp()
+                 WHERE job_id={row['job_id']} RETURNING job_id
+             )
+             UPDATE {SCHEMA}.jobs j SET reason=CASE WHEN {literal(accepted)} AND j.state='queued'
+                    AND j.reason='hypercore_observing' THEN 'hypercore_batch_accepted' ELSE j.reason END,
+                next_attempt_at=CASE WHEN {literal(accepted)} AND j.state='queued'
+                    AND j.reason='hypercore_observing' THEN '-infinity'::timestamptz ELSE j.next_attempt_at END,
+                detail=detail||
+                jsonb_build_object('automatic_rollback_eligible',{literal(sustained_regression)},
+                    'canary_space_over_budget',{literal(over_space)})
+             FROM recorded WHERE j.id=recorded.job_id""")
+            if state != 'observing':
+                event(db, 'verdict', {'id': row['job_id'], 'action': 'create'}, state)
+            continue
         db.execute(f"""UPDATE {SCHEMA}.verdicts SET observations={json_value(history[-300:])},
                        comparison={json_value(comparison)},state={literal(state)},
                        updated_at=clock_timestamp() WHERE job_id={row['job_id']}""")
         if state != 'observing':
             event(db, 'verdict', {'id': row['job_id'], 'action': 'create'}, state)
-        if row['index_fingerprint'] == 'hypercore':
-            if state in ('improved', 'mixed') and max(results) <= 1.05 and all(
-                    item['mean_blocks_after'] <= item['mean_blocks_before'] * 1.10 for item in comparison):
-                db.execute(f"UPDATE {SCHEMA}.jobs SET reason='hypercore_batch_accepted',next_attempt_at='-infinity' "
-                           f"WHERE id={row['job_id']} AND state='queued' AND reason='hypercore_observing'")
-            elif state != 'observing':
-                if state == 'mixed':
-                    db.execute(f"UPDATE {SCHEMA}.verdicts SET state='regression_review' WHERE job_id={row['job_id']}")
-                event(db, 'cycle_paused', {'id': row['job_id'], 'action': 'create'}, 'hypercore_batch_review')
-            continue
         if state == 'regression_review' and policy.get('auto_rollback') and all(strong_regression):
             indexes = index_inventory(db, row['index_oid'])
             if indexes and indexes[0]['managed'] and indexes[0]['scans'] >= 100:
                 db.execute(f"SELECT {SCHEMA}.approve_rollback({row['job_id']})")
+
+
+def queue_hypercore_rollbacks(db, policy):
+    if not policy['hypercore_auto_rollback'] or not policy['allowed_tables']:
+        return
+    for row in db.rows(f"""SELECT j.id FROM {SCHEMA}.jobs j JOIN {SCHEMA}.verdicts v ON v.job_id=j.id
+        WHERE v.state='regression_review' AND j.state='queued' AND j.reason='hypercore_observing'
+          AND j.detail @> '{{"automatic_rollback_eligible":true}}'::jsonb
+        ORDER BY v.updated_at LIMIT 20"""):
+        db.execute(f"SELECT {SCHEMA}.approve_hypercore_rollback({row['id']},true)")
 
 
 def allowed_by_policy(job, policy):
@@ -2117,6 +2170,7 @@ def run_cycle(db, cfg, allow_ddl):
         observe_timescale_indexes(db, policy)
         verified_replicas = observe_replicas(db, policy)
         measure(db, deltas, policy)
+        queue_hypercore_rollbacks(db, policy)
         emit_alerts(db)
         if not allow_ddl or policy['paused']:
             return

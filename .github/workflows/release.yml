@@ -101,7 +101,9 @@ jobs:
               bash tests/timescale-matrix.sh "$pgconfig" "$FIXTURE_TS" "$FIXTURE_EXPERIMENTAL"
             fi
             if [[ $FIXTURE_TS == 2.32.1 && $FIXTURE_EXPERIMENTAL == OFF ]]; then
-              bash tests/hypercore.sh "$pgconfig"
+              canary_regression=0
+              if [[ $FIXTURE_PG == 16.* ]]; then canary_regression=1; fi
+              PGIS_HYPERCORE_CANARY_REGRESSION="$canary_regression" bash tests/hypercore.sh "$pgconfig"
               bash tests/failover.sh "$pgconfig" hypercore
             fi
             if [[ $FIXTURE_PG == 18.* ]]; then

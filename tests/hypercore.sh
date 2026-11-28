@@ -187,16 +187,61 @@ sql -c "UPDATE index_steward.hypercore_candidates SET sampled_at=clock_timestamp
 auto_sample
 same "$(sql -c "SELECT outcome FROM index_steward.hypercore_candidates WHERE target='public.auto_events'::regclass")" queued_sparse
 auto_job=$(sql -c "SELECT id FROM index_steward.jobs WHERE detail->>'source'='hypercore_workload'")
+sql <<'SQL'
+UPDATE index_steward.policy SET hypercore_validate_batches=true,hypercore_auto_rollback=true,
+    hypercore_max_chunk_growth_percent=200;
+INSERT INTO index_steward.query_diagnostics(userid,queryid,toplevel,sampled_at,elapsed_ms,planning_ms,calls,plans,shared_blocks,temp_blocks,category,dimensions)
+SELECT oid,42002,true,now(),100,0,50,0,100,0,'execution',
+       '{"relation":{"schema_name":"public","table_name":"auto_events"},"period_seconds":60}'
+FROM pg_roles WHERE rolname=current_user;
+SQL
 auto_point="SELECT device FROM public.auto_events WHERE payload=md5('20123')"
 auto_range='SELECT sum(reading) FROM public.auto_events WHERE reading BETWEEN 20010 AND 20025'
 auto_before=$(sql -c "$auto_point; $auto_range")
 worker
 worker
-worker
-same "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" done:1
+same "$(sql -c "SELECT reason FROM index_steward.jobs WHERE id=$auto_job")" hypercore_observing
+feed_canary() {
+    python3 - "$root/bin/pg-index-steward" "$lib/libpq.so.5" "$auto_job" "$@" <<'PY'
+import runpy
+import sys
+
+steward = runpy.run_path(sys.argv[1])
+db = steward['Database'](sys.argv[2], '')
+try:
+    job = int(sys.argv[3])
+    row = db.one(f'SELECT baseline->0 AS sample,extract(epoch FROM indexed_at)::float8 AS cutoff '
+                 f'FROM index_steward.verdicts WHERE job_id={job}')
+    policy = db.one('SELECT * FROM index_steward.policy WHERE singleton')
+    for minute, ratio in enumerate(map(float, sys.argv[5:]), start=int(sys.argv[4])):
+        sample = {**row['sample'], 'sampled_epoch': row['cutoff'] + minute * 60 + 1,
+                  'elapsed': row['sample']['elapsed'] * ratio, 'hits': int(row['sample']['hits'] * ratio)}
+        steward['measure'](db, [sample], policy)
+finally:
+    db.close()
+PY
+}
+feed_canary 1 3
+same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" observing
+feed_canary 2 .5 .5
+same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" observing
+if [[ ${PGIS_HYPERCORE_CANARY_REGRESSION:-0} == 1 ]]; then
+    feed_canary 4 3 3 3
+    same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" regression_review
+    worker
+    worker
+    worker
+    same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" rolled_back
+    same "$(sql -c "SELECT detail->'before'=index_steward.hypercore_settings(target) FROM index_steward.jobs WHERE id=$auto_job")" t
+    grep -q 'hypercore_rollback_automatic' "$tmp/server.log"
+else
+    feed_canary 4 .1 .1 .1
+    worker
+    same "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" done:1
+    [[ $(sql -c "EXPLAIN (ANALYZE) $auto_point") == *bloom1_contains* ]]
+    [[ $(sql -c "EXPLAIN (ANALYZE) $auto_range") == *_ts_meta_v2_max_reading* ]]
+fi
 same "$(sql -c "$auto_point; $auto_range")" "$auto_before"
-[[ $(sql -c "EXPLAIN (ANALYZE) $auto_point") == *bloom1_contains* ]]
-[[ $(sql -c "EXPLAIN (ANALYZE) $auto_range") == *_ts_meta_v2_max_reading* ]]
 grep -q 'write_budget' "$tmp/server.log"
 sql -c "UPDATE index_steward.policy SET allowed_tables=NULL,hypercore_auto=false"
 
