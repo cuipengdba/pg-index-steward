@@ -62,7 +62,7 @@ FROM generate_series(0,127) d CROSS JOIN generate_series(1,:n) i;
 CREATE TABLE public.small_events(ts timestamptz NOT NULL, device int NOT NULL, reading int);
 SELECT create_hypertable('public.small_events','ts');
 INSERT INTO public.small_events VALUES ('2025-01-01',1,1);
-UPDATE index_steward.policy SET min_free_bytes=0,timescale_build_mib_per_second=:rate;
+UPDATE index_steward.policy SET min_free_bytes=0,timescale_build_mib_per_second=:rate,daily_limit=40;
 SQL
 if [[ ${PGIS_TEST_PG19_CANDIDATE:-0} == 1 ]]; then
     sql -c "INSERT INTO index_steward.timescale_compatibility
