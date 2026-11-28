@@ -97,6 +97,21 @@ sleep 1.1
 worker
 same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=4")" done:4
 if [[ $version == 2.32.1 ]]; then
+    stale=$(sql -c "UPDATE index_steward.policy SET max_table_bytes=1;
+        SELECT index_steward.queue_timescale_index('public.matrix_events',ARRAY['reading','device']::name[])")
+    worker
+    same "$(sql -c "SELECT reason FROM index_steward.jobs WHERE id=$stale")" table_size_policy
+    sql -c "UPDATE index_steward.jobs SET blocked_since=now()-interval '6 minutes' WHERE id=$stale"
+    worker
+    same "$(sql -c "SELECT (evidence->>'largest_chunk_bytes')::bigint>(evidence->>'chunk_limit_bytes')::bigint
+        FROM index_steward.timeseries_stalls() WHERE job_id=$stale")" t
+    sql -c "UPDATE index_steward.policy SET max_table_bytes=5368709120;
+            UPDATE index_steward.jobs SET last_diagnosed_at=now()-interval '6 minutes' WHERE id=$stale"
+    worker
+    same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$stale")" done:4
+    grep -q 'stall_recheck_ready' "$tmp/server.log"
+fi
+if [[ $version == 2.32.1 ]]; then
     sql -c "ALTER TABLE public.matrix_events SET (timescaledb.enable_columnstore=true,timescaledb.segmentby='device',timescaledb.orderby='ts');"
     sql -c "SELECT compress_chunk(chunk) FROM (SELECT show_chunks('public.matrix_events') AS chunk LIMIT 1) s"
     same "$(sql -c "SELECT string_agg(storage||':'||n,',' ORDER BY storage) FROM (SELECT storage,count(*) n FROM index_steward.timescale_storage('public.matrix_events') GROUP BY storage) s")" columnstore:1,rowstore:3

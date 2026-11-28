@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.28.0'
+VERSION = '3.29.0'
 
 
 class DatabaseError(RuntimeError):
@@ -778,6 +778,50 @@ def recheck_blockers(db, cfg, policy):
                        f"WHERE id={job['id']} AND state='queued'")
 
 
+def diagnose_timescale_stalls(db, cfg, policy):
+    if not timescale_supported(db):
+        return
+    jobs = db.rows(f"""SELECT * FROM {SCHEMA}.jobs WHERE action='create'
+        AND detail @> '{{"timescale":true}}' AND NOT (detail @> '{{"advisory":true}}')
+        AND ((state='queued' AND reason IN ('window_capacity','timescale_budget_policy','table_size_policy','disk_headroom')
+              AND coalesce(blocked_since,updated_at)<now()-interval '5 minutes'
+              AND coalesce(last_diagnosed_at,'-infinity')<now()-interval '5 minutes')
+            OR (state='failed' AND reason IN ('timescale_existing_index','timescale_definition_review','timescale_coverage')
+                AND last_diagnosed_at IS NULL))
+        ORDER BY last_diagnosed_at NULLS FIRST,id LIMIT 20""")
+    for job in jobs:
+        target = timescale_inventory(db, job)
+        if not target:
+            continue
+        detail = job['detail']
+        estimate = detail.get('build_estimate') or {}
+        capacity = min(policy['ddl_timeout_seconds'] + 5, window_capacity(cfg['maintenance_window']))
+        free = shutil.disk_usage(cfg['data_directory']).free
+        required_disk = max(policy['min_free_bytes'], 2 * target['bytes'])
+        evidence = {'reason': job['reason'], 'observed_bytes': target['bytes'], 'chunks': target['chunks'],
+            'largest_chunk_bytes': target['largest_chunk'], 'chunk_limit_bytes': policy['max_table_bytes'],
+            'disk_free_bytes': free, 'disk_required_bytes': required_disk,
+            'capacity_seconds': capacity, 'previous_estimate_seconds': estimate.get('seconds')}
+        requeue = False
+        if job['state'] == 'failed':
+            index = fetch_index(db, detail['schema'], detail.get('index'), job['target'])
+            evidence.update(index_oid=index['oid'] if index else None,
+                            index_fingerprint=index['fingerprint'] if index else None,
+                            recorded_intent=detail.get('interrupted_root'), required='verified_index_ownership')
+        else:
+            requeue = ((job['reason'] == 'disk_headroom' and free >= required_disk)
+                or (job['reason'] == 'table_size_policy' and target['largest_chunk'] <= policy['max_table_bytes'])
+                or (job['reason'] in ('window_capacity','timescale_budget_policy') and estimate and
+                    (capacity > estimate['capacity_seconds'] or target['bytes'] < estimate['bytes'] * .75
+                     or (target['largest_chunk'] < estimate['largest_chunk'] * .75
+                         and target['bytes'] < estimate['bytes'] * .75))))
+        db.execute(f"""UPDATE {SCHEMA}.jobs SET last_diagnosed_at=clock_timestamp(),
+            detail=jsonb_set(detail,'{{stall_evidence}}',{json_value(evidence)}),
+            next_attempt_at=CASE WHEN {literal(bool(requeue))} THEN clock_timestamp() ELSE next_attempt_at END
+            WHERE id={job['id']}""")
+        event(db, 'stall_recheck_ready' if requeue else 'stall_diagnosed', job, job['reason'])
+
+
 def reserve_next_window(db, job, cfg):
     start = cfg['maintenance_window'].split('-')[0]
     retry = db.execute(f"""WITH timing AS (
@@ -1322,13 +1366,16 @@ def timescale_build_budget(db, job, target, cfg, policy):
     estimate = (math.ceil(history * 1.5) + 5 if history is not None else
                 math.ceil((target['bytes'] + target['largest_chunk']) / rate) + math.ceil(target['chunks'] / 4) + 5)
     estimate = max(MIN_DDL_WINDOW_SECONDS, estimate)
-    need = max(estimate, job['required_seconds'])
+    previous = job['detail'].get('build_estimate') or {}
+    smaller = previous and target['bytes'] < previous['bytes'] * .75 and target['largest_chunk'] <= previous['largest_chunk']
+    need = estimate if smaller else max(estimate, job['required_seconds'])
     capacity = min(policy['ddl_timeout_seconds'] + 5, window_capacity(cfg['maintenance_window']))
     job['detail']['build_estimate'] = {'seconds': need, 'capacity_seconds': capacity, 'bytes': target['bytes'],
                                       'largest_chunk': target['largest_chunk'],
                                       'source': 'history' if history is not None else 'size'}
     db.execute(f"UPDATE {SCHEMA}.jobs SET detail=jsonb_set(detail,'{{build_estimate}}',"
-               f"{json_value(job['detail']['build_estimate'])}) "
+               f"{json_value(job['detail']['build_estimate'])}),"
+               f"required_seconds=CASE WHEN {literal(bool(smaller))} THEN {need} ELSE required_seconds END "
                f"WHERE id={job['id']}")
     if need > capacity:
         defer_job(db, job, 'timescale_budget_policy', policy)
@@ -2025,7 +2072,8 @@ def measure(db, deltas, policy):
                 wal_regression = old_wal > 0 and sum(
                     x.get('wal_bytes', 0) / x['calls'] >= old_wal * 1.5 for x in selected) >= 3
                 strong_regression.append(persistent and ratio >= 2 and (
-                    (blocks_old > 0 and blocks_new >= blocks_old * 1.5) or wal_regression))
+                    (blocks_old > 0 and blocks_new >= blocks_old * 1.5)
+                    or (row['index_fingerprint'] == 'hypercore' and wal_regression)))
                 result = {'queryid': item['queryid'], 'mean_ratio': ratio, 'calls': calls,
                           'mean_blocks_before': blocks_old, 'mean_blocks_after': blocks_new,
                           'wal_bytes_per_call_before': old_wal,
@@ -2212,6 +2260,8 @@ def run_cycle(db, cfg, allow_ddl):
         verified_replicas = observe_replicas(db, policy)
         measure(db, deltas, policy)
         queue_hypercore_rollbacks(db, policy)
+        if primary_ready:
+            diagnose_timescale_stalls(db, cfg, policy)
         emit_alerts(db)
         if not allow_ddl or policy['paused']:
             return
