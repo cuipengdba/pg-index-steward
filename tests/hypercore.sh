@@ -7,7 +7,10 @@ lib=$("$cfg" --libdir)
 tmp=$(mktemp -d /tmp/pgis-hypercore.XXXXXX)
 cleanup() {
     rc=$?
-    if ((rc)); then tail -60 "$tmp/server.log" >&2 || true; fi
+    if ((rc)); then
+        grep -E 'PG Index Steward|compress_index|columnstore' "$tmp/server.log" | tail -35 >&2 || true
+        tail -30 "$tmp/server.log" >&2 || true
+    fi
     "$bin/pg_ctl" -D "$tmp/data" -m fast stop >/dev/null 2>&1 || true
     rm -rf -- "$tmp"
 }
@@ -189,7 +192,7 @@ same "$(sql -c "SELECT outcome FROM index_steward.hypercore_candidates WHERE tar
 auto_job=$(sql -c "SELECT id FROM index_steward.jobs WHERE detail->>'source'='hypercore_workload'")
 sql <<'SQL'
 UPDATE index_steward.policy SET hypercore_validate_batches=true,hypercore_auto_rollback=true,
-    hypercore_max_chunk_growth_percent=200;
+    hypercore_max_chunk_growth_percent=200,daily_limit=30;
 INSERT INTO index_steward.query_diagnostics(userid,queryid,toplevel,sampled_at,elapsed_ms,planning_ms,calls,plans,shared_blocks,temp_blocks,category,dimensions)
 SELECT oid,42002,true,now(),100,0,50,0,100,0,'execution',
        '{"relation":{"schema_name":"public","table_name":"auto_events"},"period_seconds":60}'

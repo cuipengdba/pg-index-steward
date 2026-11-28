@@ -1764,6 +1764,9 @@ def hypercore_configure(db, job, cfg, policy):
             update_job(db, job, 'cancelled', 'Existing sparse definitions require manual review', 'hypercore_existing_sparse')
             return True
         db.execute(f"ALTER TABLE {table} {alter}")
+        if rollback and not layout and detail['restore']['sparse_indexes'] is not None:
+            orderby = ddl_value(detail['restore']['orderby'])
+            db.execute(f"ALTER TABLE {table} SET (timescaledb.orderby={orderby})")
         after = db.one(f"SELECT {SCHEMA}.hypercore_settings({job['target']}::regclass) AS config")['config']
         if rollback and after != detail['restore']:
             db.execute('ROLLBACK')
