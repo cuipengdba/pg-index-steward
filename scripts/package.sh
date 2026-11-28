@@ -16,7 +16,7 @@ install -m 0755 "$root/bin/pg-index-steward" "$bundle/bin/"
 install -m 0644 "$root/pg_index_steward.control" "$root/README.md" "$root/LICENSE" "$bundle/"
 install -m 0644 "$root/assets/steward.svg" "$bundle/assets/"
 test "$(python3 "$root/bin/pg-index-steward" --version)" = "PG Index Steward $version"
-for document in CHANGELOG.md ROADMAP.md; do
+for document in CHANGELOG.md ROADMAP.md BENCHMARKS.md; do
     if [[ -f $root/$document ]]; then
         install -m 0644 "$root/$document" "$bundle/"
     fi

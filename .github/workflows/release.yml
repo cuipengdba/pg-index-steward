@@ -107,7 +107,7 @@ jobs:
               bash tests/failover.sh "$pgconfig" hypercore
             fi
             if [[ $FIXTURE_PG == 18.* ]]; then
-              bash tests/timescale-large.sh "$pgconfig"
+              PGIS_TEST_INTERRUPTION_PHASES=all bash tests/timescale-large.sh "$pgconfig"
               bash tests/failover.sh "$pgconfig" scale
               PGIS_HYPERCORE_ROWS=1000000 PGIS_HYPERCORE_REPORT="$RUNNER_TEMP/hypercore.json" bash tests/hypercore.sh "$pgconfig"
             fi
@@ -124,7 +124,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
@@ -187,10 +187,58 @@ jobs:
           for archive in dist/*.tar.gz; do
             gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" --bundle dist/provenance.jsonl --deny-self-hosted-runners
           done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-offline-bundles
+          path: dist/
+          if-no-files-found: error
+
+  offline-install:
+    needs: [package]
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - {runner: ubuntu-22.04, arch: x86_64}
+          - {runner: ubuntu-22.04-arm, arch: aarch64}
+    runs-on: ${{ matrix.platform.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-offline-bundles
+          path: dist
+      - name: Install PostgreSQL test prerequisite
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc > /dev/null
+          echo 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt jammy-pgdg main' | sudo tee /etc/apt/sources.list.d/steward-pgdg.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends postgresql-18 postgresql-server-dev-18
+      - name: Install the signed archive with networking disabled
+        env:
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          archive="dist/pg-index-steward-${GITHUB_REF_NAME#v}-linux-$ARCH.tar.gz"
+          sudo unshare --net -- bash tests/offline-install.sh "$archive" /usr/lib/postgresql/18/bin/pg_config "$(id -un)"
+
+  publish:
+    needs: [offline-install]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-offline-bundles
+          path: dist
       - name: Publish native-tested release packages
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          (cd dist && sha256sum -c SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS dist/provenance.jsonl --clobber
           elif [[ "$GITHUB_REF_NAME" != *-* ]]; then

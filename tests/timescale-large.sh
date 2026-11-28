@@ -84,32 +84,55 @@ same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_s
 worker
 same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$small")" done
 same "$(sql -c "SELECT count(*) FROM public.large_events")" "$((128*rows_per_chunk))"
-interrupted=$(sql -c "SELECT index_steward.queue_timescale_index('public.large_events',ARRAY['ts','device']::name[])")
-chunk=$(sql -c "SELECT show_chunks('public.large_events') LIMIT 1")
-coproc locker { sql; }
-lock_pid=$locker_PID
-exec {lock_input}>&"${locker[1]}" {lock_output}<&"${locker[0]}"
-printf '%s\n' 'BEGIN;' "LOCK $chunk IN SHARE UPDATE EXCLUSIVE MODE;" "SELECT 'locked';" >&"$lock_input"
-read -r -t 10 -u "$lock_output" locked
-same "$locked" locked
-worker >"$tmp/interrupted-worker.log" 2>&1 &
-worker_pid=$!
-victims="SELECT pid FROM pg_stat_activity WHERE application_name='pg-index-steward' AND query LIKE 'CREATE INDEX %' AND wait_event_type='Lock'"
-victim=''
-for _ in {1..300}; do
+interrupt_at() {
+    local position=$1 keys=$2 method=$3 restart=$4 interrupted chunk lock_pid lock_input lock_output
+    local worker_pid victims victim index found expected
+    interrupted=$(sql -c "SELECT index_steward.queue_timescale_index('public.large_events',$keys,'$method')")
+    chunk=$(sql -c "SELECT c FROM show_chunks('public.large_events') c ORDER BY c::oid OFFSET $position LIMIT 1")
+    coproc locker { sql; }
+    lock_pid=$locker_PID
+    exec {lock_input}>&"${locker[1]}" {lock_output}<&"${locker[0]}"
+    printf '%s\n' 'BEGIN;' "LOCK $chunk IN SHARE UPDATE EXCLUSIVE MODE;" "SELECT 'locked';" >&"$lock_input"
+    read -r -t 10 -u "$lock_output" locked
+    same "$locked" locked
+    worker >"$tmp/interrupted-worker.log" 2>&1 &
+    worker_pid=$!
+    victims="SELECT pid FROM pg_stat_activity WHERE application_name='pg-index-steward' AND query LIKE 'CREATE INDEX %' AND wait_event_type='Lock'"
+    victim=''
+    for _ in {1..300}; do
     victim=$(sql -c "$victims")
     [[ -z $victim ]] || break
     sleep .1
-done
-[[ $victim =~ ^[0-9]+$ ]]
-same "$(sql -c "SELECT pg_terminate_backend($victim)")" t
-wait "$worker_pid" || true
-same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$interrupted")" running
-printf '%s\n' 'ROLLBACK;' '\q' >&"$lock_input"
-wait "$lock_pid"
-worker
-worker
-same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$interrupted")" done:128
+    done
+    [[ $victim =~ ^[0-9]+$ ]]
+    same "$(sql -c "SELECT pg_terminate_backend($victim)")" t
+    wait "$worker_pid" || true
+    same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$interrupted")" running
+    index=$(sql -c "SELECT detail->>'index' FROM index_steward.jobs WHERE id=$interrupted")
+    found=$(sql -c "SELECT count(*) FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid
+    JOIN pg_inherits h ON h.inhrelid=i.indrelid
+    WHERE h.inhparent='public.large_events'::regclass AND right(c.relname,length('$index'))='$index'")
+    expected=$position
+    same "$found" "$expected"
+    printf '%s\n' 'ROLLBACK;' '\q' >&"$lock_input"
+    wait "$lock_pid"
+    if [[ $restart == restart ]]; then
+    "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
+    fi
+    worker
+    worker
+    same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$interrupted")" done:128
+    printf 'Recovered job %s after %s committed child indexes\n' "$interrupted" "$found"
+}
+
+original_query="SELECT count(*),min(ts) FROM public.large_events WHERE device=42"
+before=$(sql -c "$original_query")
+interrupt_at 0 "ARRAY['ts','device']::name[]" btree online
+if [[ ${PGIS_TEST_INTERRUPTION_PHASES:-first} == all ]]; then
+    interrupt_at 63 "ARRAY['device','ts']::name[]" btree restart
+    interrupt_at 126 "ARRAY['device']::name[]" brin online
+fi
+same "$(sql -c "$original_query")" "$before"
 same "$(sql -c "SELECT indisvalid FROM pg_index i JOIN index_steward.jobs j ON i.indexrelid=(j.detail->'owned_index'->>'oid')::oid WHERE j.id=$job")" t
 grep -q 'recovery_queued' "$tmp/server.log"
 printf 'Verified reserved-window scheduling and final coverage with fixture %s\n' "$size"
