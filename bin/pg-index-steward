@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.21.0'
+VERSION = '3.22.0'
 
 
 class DatabaseError(RuntimeError):
@@ -698,7 +698,7 @@ def update_job(db, job, state, message, reason=None):
                    attempts=attempts+CASE WHEN {literal(state)}='running' THEN 1 ELSE 0 END,
                    retry_streak=retry_streak+CASE WHEN {literal(state)}='running' THEN 1 ELSE 0 END,
                    blocked_since=CASE WHEN {literal(state)} IN ('queued','running') THEN blocked_since END,
-                   reserved_at=CASE WHEN {literal(state)}='queued' THEN reserved_at END,
+                   reserved_at=CASE WHEN {literal(state)} IN ('queued','running') THEN reserved_at END,
                    blocker_checks=CASE WHEN {literal(state)} IN ('queued','running') THEN blocker_checks ELSE 0 END,
                    last_started_at=CASE WHEN {literal(state)}='running' THEN clock_timestamp() ELSE last_started_at END,
                    updated_at=clock_timestamp() WHERE id={job['id']} RETURNING id,attempts)
@@ -776,11 +776,12 @@ def recheck_blockers(db, cfg, policy):
 def reserve_next_window(db, job, cfg):
     start = cfg['maintenance_window'].split('-')[0]
     retry = db.execute(f"""WITH timing AS (
-        SELECT current_date + {literal(start)}::time AS boundary, localtimestamp AS current_time
+        SELECT current_date + {literal(start)}::time AS boundary, localtimestamp AS local_now
     ), saved AS (
         UPDATE {SCHEMA}.jobs SET state='queued',reason='window_capacity',message='Waiting for enough time in the next window',
         reserved_at=coalesce(reserved_at,clock_timestamp()),
-        next_attempt_at=(SELECT (boundary + CASE WHEN boundary<=current_time THEN interval '1 day'
+        reserved_window={literal(cfg['maintenance_window'])},
+        next_attempt_at=(SELECT (boundary + CASE WHEN boundary<=local_now THEN interval '1 day'
                              ELSE interval '0' END) AT TIME ZONE current_setting('TimeZone') FROM timing)
         WHERE id={job['id']} RETURNING next_attempt_at::text
     ) SELECT next_attempt_at FROM saved""")
@@ -2019,7 +2020,8 @@ def run_cycle(db, cfg, allow_ddl):
             return
         recheck_blockers(db, cfg, policy)
         jobs = db.rows(f"""SELECT * FROM {SCHEMA}.jobs WHERE state='queued'
-                       AND next_attempt_at<=clock_timestamp()
+                       AND (next_attempt_at<=clock_timestamp() OR
+                            (reason='window_capacity' AND reserved_window IS DISTINCT FROM {literal(cfg['maintenance_window'])}))
                        AND NOT COALESCE((detail->>'advisory')::boolean,false)
                        AND (action<>'create' OR COALESCE((detail->>'partition')::boolean,false)
                            OR COALESCE((detail->>'timescale')::boolean,false)

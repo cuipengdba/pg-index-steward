@@ -104,6 +104,9 @@ jobs:
               bash tests/hypercore.sh "$pgconfig"
               bash tests/failover.sh "$pgconfig" hypercore
             fi
+            if [[ $FIXTURE_PG == 18.* ]]; then
+              bash tests/timescale-large.sh "$pgconfig"
+            fi
           fi
 
   package:
