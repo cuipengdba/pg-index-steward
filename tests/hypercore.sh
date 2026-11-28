@@ -141,6 +141,64 @@ same "$(sql -c "$point")" "$point_before"
 same "$(sql -c "$range")" "$range_before"
 printf 'Verified columnstore baseline on %s\n' "$("$cfg" --version)"
 
+sql <<'SQL'
+CREATE TABLE public.auto_events(ts timestamptz NOT NULL,device int NOT NULL,reading int NOT NULL,payload text);
+SELECT create_hypertable('public.auto_events','ts',chunk_time_interval=>interval '1 day');
+ALTER TABLE public.auto_events SET (timescaledb.enable_columnstore=true,timescaledb.orderby='ts');
+INSERT INTO public.auto_events SELECT ts,device,reading,payload FROM public.telemetry;
+SELECT compress_chunk(c) FROM show_chunks('public.auto_events') c;
+ANALYZE public.auto_events;
+UPDATE index_steward.policy SET hypercore_auto=true,hypercore_validate_batches=false,
+    hypercore_max_write_rows_per_second=1;
+SQL
+auto_sample() {
+    python3 - "$root/bin/pg-index-steward" "$lib/libpq.so.5" <<'PY'
+import runpy
+import sys
+
+steward = runpy.run_path(sys.argv[1])
+db = steward['Database'](sys.argv[2], '')
+try:
+    deltas = []
+    for predicate in ("payload = 'abc'", 'reading > 20000'):
+        shape = db.one("SELECT index_steward.candidates(" +
+                       steward['literal']('SELECT reading FROM public.auto_events WHERE ' + predicate) +
+                       ') AS shape')['shape']
+        assert shape, predicate
+        deltas.append({'calls': 100, 'elapsed': 3000, 'candidate_shape': shape})
+    steward['propose_hypercore'](db, deltas, db.one('SELECT * FROM index_steward.policy WHERE singleton'))
+finally:
+    db.close()
+PY
+}
+auto_sample
+same "$(sql -c 'SELECT count(*) FROM index_steward.hypercore_candidates')" 0
+sql -c "UPDATE index_steward.policy SET allowed_tables=ARRAY['\"public\".\"auto_events\"']"
+auto_sample
+same "$(sql -c "SELECT outcome FROM index_steward.hypercore_candidates WHERE target='public.auto_events'::regclass")" awaiting_write_sample
+sql -c "INSERT INTO public.auto_events
+    SELECT '2026-01-03 UTC'::timestamptz+i*interval '1 second',i,i,md5(i::text)
+    FROM generate_series(1,100) i"
+sql -c "UPDATE index_steward.hypercore_candidates SET sampled_at=clock_timestamp()-interval '15 seconds'"
+auto_sample
+same "$(sql -c "SELECT outcome FROM index_steward.hypercore_candidates WHERE target='public.auto_events'::regclass")" write_budget
+sql -c "UPDATE index_steward.hypercore_candidates SET sampled_at=clock_timestamp()-interval '15 seconds'"
+auto_sample
+same "$(sql -c "SELECT outcome FROM index_steward.hypercore_candidates WHERE target='public.auto_events'::regclass")" queued_sparse
+auto_job=$(sql -c "SELECT id FROM index_steward.jobs WHERE detail->>'source'='hypercore_workload'")
+auto_point="SELECT device FROM public.auto_events WHERE payload=md5('20123')"
+auto_range='SELECT sum(reading) FROM public.auto_events WHERE reading BETWEEN 20010 AND 20025'
+auto_before=$(sql -c "$auto_point; $auto_range")
+worker
+worker
+worker
+same "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" done:1
+same "$(sql -c "$auto_point; $auto_range")" "$auto_before"
+[[ $(sql -c "EXPLAIN (ANALYZE) $auto_point") == *bloom1_contains* ]]
+[[ $(sql -c "EXPLAIN (ANALYZE) $auto_range") == *_ts_meta_v2_max_reading* ]]
+grep -q 'write_budget' "$tmp/server.log"
+sql -c "UPDATE index_steward.policy SET allowed_tables=NULL,hypercore_auto=false"
+
 if [[ -n ${PGIS_HYPERCORE_ROWS:-} ]]; then
     [[ $PGIS_HYPERCORE_ROWS =~ ^[1-9][0-9]*$ ]]
     sql -v rows="$PGIS_HYPERCORE_ROWS" <<'SQL'
