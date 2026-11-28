@@ -108,6 +108,7 @@ jobs:
             fi
             if [[ $FIXTURE_PG == 18.* ]]; then
               bash tests/timescale-large.sh "$pgconfig"
+              bash tests/failover.sh "$pgconfig" scale
               PGIS_HYPERCORE_ROWS=1000000 PGIS_HYPERCORE_REPORT="$RUNNER_TEMP/hypercore.json" bash tests/hypercore.sh "$pgconfig"
             fi
           fi

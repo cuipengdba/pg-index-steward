@@ -5,12 +5,15 @@ cfg=${1:?Pass pg_config}
 bin=$("$cfg" --bindir)
 lib=$("$cfg" --libdir)
 mode=${2:-native}
+size=${3:-smoke}
 preload=pg_stat_statements,pg_index_steward
 if [[ $mode != native ]]; then preload=timescaledb,$preload; fi
 tmp=$(mktemp -d /tmp/pgis-ha.XXXXXX)
 primary="$tmp/primary"
 standby="$tmp/standby"
 cleanup() {
+    rc=$?
+    if ((rc)); then tail -30 "$tmp/primary.log" "$tmp/standby.log" >&2 || true; fi
     "$bin/pg_ctl" -D "$standby" -m fast stop >/dev/null 2>&1 || true
     "$bin/pg_ctl" -D "$primary" -m fast stop >/dev/null 2>&1 || true
     rm -rf -- "$tmp"
@@ -54,6 +57,24 @@ INSERT INTO public.events SELECT '2026-01-01 UTC'::timestamptz+i*interval '30 se
   FROM generate_series(1,10000) i;
 SQL
 fi
+if [[ $mode == scale ]]; then
+    rows=64
+    if [[ $size == full ]]; then rows=50000; fi
+    sql -v rows="$rows" <<'SQL'
+CREATE EXTENSION timescaledb;
+CREATE TABLE public.events(ts timestamptz NOT NULL,device int NOT NULL,payload text);
+ALTER TABLE public.events ALTER COLUMN payload SET STORAGE PLAIN;
+SELECT create_hypertable('public.events','ts',chunk_time_interval=>interval '1 day');
+INSERT INTO public.events
+SELECT '2025-01-01 UTC'::timestamptz+d*interval '1 day'+i*interval '1 second',
+   i%1024,repeat(md5((i+d)::text),57)
+FROM generate_series(0,127) d CROSS JOIN generate_series(1,:rows) i;
+SQL
+    sql -c "SELECT sum(pg_relation_size(c)),count(*) FROM show_chunks('public.events') c"
+    if [[ $size == full ]]; then
+        check "$(sql -c "SELECT sum(pg_relation_size(c))>=10::bigint*1024*1024*1024 FROM show_chunks('public.events') c")" t
+    fi
+fi
 if [[ $mode == hypercore ]]; then
     sql <<'SQL'
 CREATE EXTENSION timescaledb;
@@ -87,6 +108,16 @@ old_socket=$PGHOST
 export PGHOST="$tmp/standby-sock"
 check "$(sql -c 'SELECT pg_is_in_recovery()')" t
 if [[ $mode == hypercore ]]; then
+    export PGHOST="$old_socket"
+    sql -c "SELECT drop_chunks('public.telemetry',older_than=>'2026-01-02 UTC'::timestamptz);
+            INSERT INTO public.telemetry VALUES ('2026-01-02 03:45 UTC',1,-1),('2026-01-05 UTC',1,-2)"
+    lsn=$(sql -c 'SELECT pg_current_wal_flush_lsn()')
+    export PGHOST="$tmp/standby-sock"
+    for _ in {1..100}; do
+        [[ $(sql -c "SELECT pg_last_wal_replay_lsn()>='$lsn'::pg_lsn") == t ]] && break
+        sleep .1
+    done
+    check "$(sql -c "SELECT pg_last_wal_replay_lsn()>='$lsn'::pg_lsn")" t
     cycle
     check "$(sql -c "SELECT state FROM index_steward.jobs WHERE detail->>'step'='rebuild'")" queued
     "$bin/pg_ctl" -D "$primary" -m immediate -w stop >/dev/null
@@ -95,10 +126,52 @@ if [[ $mode == hypercore ]]; then
     check "$(sql -c "SELECT jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE detail->>'step'='rebuild'")" 1
     sql -c "UPDATE index_steward.policy SET primary_epoch_at=now()-interval '301 seconds'"
     for _ in {1..3}; do cycle; done
-    check "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE detail->>'step'='rebuild'")" done:3
-    check "$(sql -c 'SELECT count(*) FROM public.telemetry')" 3000
+    check "$(sql -c "SELECT state||':'||(detail->>'reconciled_retired_chunks') FROM index_steward.jobs WHERE detail->>'step'='rebuild'")" done:1
+    check "$(sql -c 'SELECT count(*) FROM public.telemetry WHERE reading IN (-1,-2)')" 2
+    check "$(sql -c "SELECT count(*) FROM timescaledb_information.chunk_columnstore_settings
+        WHERE hypertable='public.telemetry'::regclass AND index::text LIKE '%bloom%'")" 2
+    grep -q 'PG Index Steward .*"event":"hypercore_reconciled".*"reason":"timeline_changed"' "$tmp/standby.log"
     grep -q 'PG Index Steward .*"reason":"hypercore_rebuild_complete"' "$tmp/standby.log"
     printf 'Resumed a columnstore maintenance job on the promoted standby\n'
+    exit 0
+fi
+if [[ $mode == scale ]]; then
+    export PGHOST="$old_socket"
+    sql -c "UPDATE index_steward.policy SET retry_limit=1"
+    PGHOST="$tmp/standby-sock" sql -c "SELECT pg_wal_replay_pause()" >/dev/null
+    job=$(sql -c "SELECT index_steward.queue_timescale_index('public.events',ARRAY['device','ts']::name[])")
+    sql -c "SELECT count(pg_logical_emit_message(false,'steward-scale',repeat('w',1048576))) FROM generate_series(1,72);
+            SELECT drop_chunks('public.events',older_than=>'2025-01-02 UTC'::timestamptz)"
+    cat >"$tmp/events.sql" <<'EOF'
+SELECT count(*) FROM public.events WHERE ts >= '2025-01-03 UTC' AND ts < '2025-01-04 UTC' AND device=12;
+INSERT INTO public.events VALUES ('2025-05-10 UTC',-1,'new'), ('2025-01-03 UTC',-1,'late');
+EOF
+    "$bin/pgbench" -n -c 2 -j 2 -R 4 -T 10 -f "$tmp/events.sql" >"$tmp/bench.log" 2>&1 &
+    load_pid=$!
+    cycle
+    check "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$job")" queued:replication_lag
+    wait "$load_pid"
+    PGHOST="$tmp/standby-sock" sql -c "SELECT pg_wal_replay_resume()" >/dev/null
+    lsn=$(sql -c 'SELECT pg_current_wal_flush_lsn()')
+    export PGHOST="$tmp/standby-sock"
+    for _ in {1..300}; do
+        [[ $(sql -c "SELECT pg_last_wal_replay_lsn()>='$lsn'::pg_lsn") == t ]] && break
+        sleep .1
+    done
+    check "$(sql -c "SELECT pg_last_wal_replay_lsn()>='$lsn'::pg_lsn")" t
+    "$bin/pg_ctl" -D "$primary" -m immediate -w stop >/dev/null
+    test ! -S "$old_socket/.s.PGSQL.5432" || ! PGHOST="$old_socket" "$bin/pg_isready" >/dev/null
+    "$bin/pg_ctl" -D "$standby" -w promote >/dev/null
+    cycle
+    check "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$job")" queued
+    sql -c "UPDATE index_steward.policy SET primary_epoch_at=now()-interval '301 seconds'"
+    before=$(sql -c "SELECT count(*) FROM public.events WHERE device=-1")
+    [[ $before -gt 0 ]]
+    cycle
+    check "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$job")" done:128
+    check "$(sql -c "SELECT count(*) FROM public.events WHERE device=-1")" "$before"
+    check "$(sql -c "SELECT indisvalid FROM pg_index WHERE indexrelid=(SELECT (detail->'owned_index'->>'oid')::oid FROM index_steward.jobs WHERE id=$job)")" t
+    printf 'Completed the same blocked index job on the fenced standby with all 128 current chunks (%s)\n' "$size"
     exit 0
 fi
 if [[ $mode == timescale ]]; then

@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.27.0'
+VERSION = '3.28.0'
 
 
 class DatabaseError(RuntimeError):
@@ -668,6 +668,10 @@ def observe_primary_epoch(db, policy):
         UPDATE {SCHEMA}.index_usage SET idle_since=now();
         UPDATE {SCHEMA}.timescale_usage SET idle_since=now();
         DELETE FROM {SCHEMA}.workload;
+        DELETE FROM {SCHEMA}.hypercore_candidates;
+        UPDATE {SCHEMA}.jobs SET next_attempt_at=least(next_attempt_at,now())
+            WHERE state='queued' AND (detail @> '{{"timescale":true}}' OR detail @> '{{"hypercore":true}}')
+              AND reason IN ('55P03','long_transaction','replication_lag','disk_headroom','hypercore_worker_interrupted');
         COMMIT""")
     event(db, 'primary_epoch_changed', reason='timeline_changed')
     return policy['failover_grace_seconds'] == 0
@@ -1593,6 +1597,22 @@ def retire_timescale_index(db, job, guards, policy):
     return True
 
 
+def reconcile_hypercore_epoch(db, job, policy):
+    detail = job['detail']
+    epoch = policy['primary_epoch']
+    if detail.get('reconciled_epoch') == epoch:
+        return
+    completed = detail.get('completed_chunks', [])
+    surviving = db.one(f"""SELECT count(*) AS count FROM pg_inherits
+        WHERE inhparent={job['target']} AND inhrelid=ANY(
+          ARRAY[{','.join(str(int(oid)) for oid in completed)}]::oid[])""")['count']
+    db.execute(f"""UPDATE {SCHEMA}.jobs SET detail=detail||jsonb_build_object(
+        'reconciled_epoch',{literal(epoch)},'reconciled_surviving_chunks',{surviving},
+        'reconciled_retired_chunks',{len(completed)-surviving}) WHERE id={job['id']}""")
+    if detail.get('reconciled_epoch') or completed:
+        event(db, 'hypercore_reconciled', job, 'timeline_changed')
+
+
 def hypercore_rebuild(db, job, cfg, budget, policy):
     detail = job['detail']
     table = relation(detail['schema'], detail['table'])
@@ -1615,6 +1635,11 @@ def hypercore_rebuild(db, job, cfg, budget, policy):
     if not target or target['distributed'] or target['tablespace'] or target['external_tablespace']:
         update_job(db, job, 'cancelled', 'Hypertable layout changed', 'hypercore_identity')
         return False
+    actual = db.one(f"SELECT {SCHEMA}.hypercore_settings({parent}::regclass) AS config")['config']
+    if actual != desired:
+        update_job(db, job, 'cancelled', 'Hypertable configuration changed before completion', 'hypercore_identity')
+        return False
+    reconcile_hypercore_epoch(db, job, policy)
     bytes_required = 'pg_total_relation_size(s.compress_relid)'
     if layout:
         bytes_required = f'greatest({bytes_required},coalesce(sizes.rowstore_bytes,0),pg_total_relation_size(c.oid))'
@@ -1632,15 +1657,28 @@ def hypercore_rebuild(db, job, cfg, budget, policy):
         WHERE v.hypertable={parent} AND ({mismatch}){scope}
         ORDER BY c.oid LIMIT 1""")
     if not chunk:
-        actual = db.one(f"SELECT {SCHEMA}.hypercore_settings({parent}::regclass) AS config")['config']
-        if actual == detail['after']:
+        db.execute('BEGIN')
+        try:
+            db.execute(f"SET LOCAL statement_timeout='{min(budget, 15)}s'")
+            db.execute(f'LOCK TABLE ONLY {table} IN SHARE UPDATE EXCLUSIVE MODE')
+            still_current = db.one(f"""SELECT {SCHEMA}.hypercore_settings({parent}::regclass)={json_value(desired)}
+                AND NOT EXISTS (SELECT FROM timescaledb_information.chunk_columnstore_settings v
+                    JOIN pg_class c ON c.oid=v.chunk WHERE v.hypertable={parent} AND ({mismatch}){scope}) AS ready""")
+            if not still_current['ready']:
+                db.execute('ROLLBACK')
+                defer_job(db, job, 'hypercore_catalog_changed', policy, attempted=True)
+                return True
             if rollback:
                 db.execute(f"UPDATE {SCHEMA}.verdicts SET state='rolled_back',updated_at=clock_timestamp() "
                            f"WHERE job_id={int(detail['source_job'])}")
             update_job(db, job, 'done', 'Columnstore chunk settings match the approved configuration',
                        'hypercore_rollback_complete' if rollback else 'hypercore_rebuild_complete')
-        else:
-            update_job(db, job, 'cancelled', 'Hypertable configuration changed before completion', 'hypercore_identity')
+            db.execute('COMMIT')
+        except DatabaseError as error:
+            db.execute('ROLLBACK')
+            if not retryable(error):
+                raise
+            defer_job(db, job, error.sqlstate, policy, attempted=True)
         return False
     db.execute(f"UPDATE {SCHEMA}.jobs SET detail=detail||jsonb_build_object('active_chunk',{chunk['oid']}::oid,"
                f"'active_chunk_bytes',{chunk['bytes']}::bigint) WHERE id={job['id']}")
