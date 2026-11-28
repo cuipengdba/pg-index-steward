@@ -89,9 +89,6 @@ wait "$lock_pid"
 # Simulate a new runner finding the interrupted job's durable intent.
 sql -c "UPDATE index_steward.jobs SET state='running' WHERE reason='55P03' AND state='queued'"
 worker
-same "$(sql -c "SELECT count(*) FROM index_steward.jobs WHERE reason='timescale_worker_interrupted'")" 1
-sql -c "UPDATE index_steward.jobs SET next_attempt_at=now() WHERE reason='timescale_worker_interrupted'"
-worker
 same "$(sql -c "SELECT count(*) FROM index_steward.jobs WHERE state='queued' AND reason='timescale_rebuild'")" 1
 worker
 same "$(sql -c "SELECT count(*) FROM index_steward.jobs WHERE state='done' AND detail->'coverage'->>'indexed'='4'")" 3

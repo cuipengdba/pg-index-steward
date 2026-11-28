@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.22.0'
+VERSION = '3.23.0'
 
 
 class DatabaseError(RuntimeError):
@@ -1142,7 +1142,9 @@ def timescale_index_matches(db, job, index):
 
 def timescale_reconcile(db, job, index, policy):
     detail = job['detail']
-    if detail.get('build_intent') != detail['index'] or not timescale_index_matches(db, job, index):
+    marker = detail.get('interrupted_root')
+    if (detail.get('build_intent') != detail['index'] or not timescale_index_matches(db, job, index)
+            or (marker and any(index[key] != marker[key] for key in ('oid','fingerprint')))):
         update_job(db, job, 'failed', 'Inspect unverified hypertable index ownership', 'timescale_existing_index')
         return False
     coverage = timescale_coverage(db, job)
@@ -1189,7 +1191,7 @@ def timescale_reconcile(db, job, index, policy):
                 update_job(db, job, 'failed', 'Inspect ambiguous equivalent chunk indexes', 'timescale_definition_review')
                 return True
         db.execute(f"DROP INDEX {relation(detail['schema'], detail['index'])}")
-        db.execute(f"UPDATE {SCHEMA}.jobs SET state='queued',reason='timescale_rebuild',"
+        db.execute(f"UPDATE {SCHEMA}.jobs SET state='queued',reason='timescale_rebuild',detail=detail-'interrupted_root',"
                    f"next_attempt_at='-infinity',updated_at=clock_timestamp() WHERE id={job['id']}")
         db.execute('COMMIT')
         event(db, 'cleanup_completed', job, 'timescale_rebuild')
@@ -1937,6 +1939,16 @@ def recover_jobs(db, policy):
         detail = job['detail']
         if detail.get('hypercore'):
             defer_job(db, job, 'hypercore_worker_interrupted', policy)
+            continue
+        if detail.get('timescale') and job['action'] == 'create':
+            idx = fetch_index(db, detail['schema'], detail['index'], job['target'])
+            if idx and not detail.get('interrupted_root') and detail.get('build_intent') == detail['index']:
+                marker = {key: idx[key] for key in ('oid', 'fingerprint')}
+                db.execute(f"UPDATE {SCHEMA}.jobs SET detail=jsonb_set(detail,'{{interrupted_root}}',{json_value(marker)}) WHERE id={job['id']}")
+            db.execute(f"""UPDATE {SCHEMA}.jobs SET state='queued',reason='timescale_worker_interrupted',
+                message='Reconciling the interrupted build',next_attempt_at=clock_timestamp(),
+                updated_at=clock_timestamp() WHERE id={job['id']}""")
+            event(db, 'recovery_queued', job, 'timescale_worker_interrupted')
             continue
         if detail.get('timescale'):
             defer_job(db, job, 'timescale_worker_interrupted', policy)

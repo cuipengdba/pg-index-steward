@@ -80,4 +80,32 @@ same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_s
 worker
 same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$small")" done
 same "$(sql -c "SELECT count(*) FROM public.large_events")" "$((128*rows_per_chunk))"
+interrupted=$(sql -c "SELECT index_steward.queue_timescale_index('public.large_events',ARRAY['ts','device']::name[])")
+chunk=$(sql -c "SELECT show_chunks('public.large_events') LIMIT 1")
+coproc locker { sql; }
+lock_pid=$locker_PID
+exec {lock_input}>&"${locker[1]}" {lock_output}<&"${locker[0]}"
+printf '%s\n' 'BEGIN;' "LOCK $chunk IN SHARE UPDATE EXCLUSIVE MODE;" "SELECT 'locked';" >&"$lock_input"
+read -r -t 10 -u "$lock_output" locked
+same "$locked" locked
+worker >"$tmp/interrupted-worker.log" 2>&1 &
+worker_pid=$!
+victims="SELECT pid FROM pg_stat_activity WHERE application_name='pg-index-steward' AND query LIKE 'CREATE INDEX %' AND wait_event_type='Lock'"
+victim=''
+for _ in {1..300}; do
+    victim=$(sql -c "$victims")
+    [[ -z $victim ]] || break
+    sleep .1
+done
+[[ $victim =~ ^[0-9]+$ ]]
+same "$(sql -c "SELECT pg_terminate_backend($victim)")" t
+wait "$worker_pid" || true
+same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$interrupted")" running
+printf '%s\n' 'ROLLBACK;' '\q' >&"$lock_input"
+wait "$lock_pid"
+worker
+worker
+same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$interrupted")" done:128
+same "$(sql -c "SELECT indisvalid FROM pg_index i JOIN index_steward.jobs j ON i.indexrelid=(j.detail->'owned_index'->>'oid')::oid WHERE j.id=$job")" t
+grep -q 'recovery_queued' "$tmp/server.log"
 printf 'Verified reserved-window scheduling and final coverage with fixture %s\n' "$size"
