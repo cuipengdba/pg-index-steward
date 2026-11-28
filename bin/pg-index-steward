@@ -715,8 +715,9 @@ def update_job(db, job, state, message, reason=None):
 def defer_job(db, job, reason, policy, attempted=False):
     streak = job['retry_streak'] + int(attempted)
     base = {'55P03': 30, '40P01': 60, 'disk_headroom': 300, '53100': 300,
-            'replication_lag': 180, '57014': 180}.get(reason, 120)
-    delay = min(3600, base * (2 ** min(streak, 5)))
+            'replication_lag': 180, '57014': 180, 'timescale_cleanup_timeout': 5}.get(reason, 120)
+    ceiling = 60 if reason == 'timescale_cleanup_timeout' else 3600
+    delay = min(ceiling, base * (2 ** min(streak, 5)))
     rows = db.execute(f"""WITH deferred AS (UPDATE {SCHEMA}.jobs SET state='queued',
                    message={literal(reason)},reason={literal(reason)},
                    blocker_checks=CASE WHEN reason={literal(reason)} THEN blocker_checks+1 ELSE 1 END,
@@ -783,7 +784,8 @@ def diagnose_timescale_stalls(db, cfg, policy):
         return
     jobs = db.rows(f"""SELECT * FROM {SCHEMA}.jobs WHERE action='create'
         AND detail @> '{{"timescale":true}}' AND NOT (detail @> '{{"advisory":true}}')
-        AND ((state='queued' AND reason IN ('window_capacity','timescale_budget_policy','table_size_policy','disk_headroom')
+        AND ((state='queued' AND reason IN ('window_capacity','timescale_budget_policy','table_size_policy',
+                                             'disk_headroom','timescale_cleanup_timeout')
               AND coalesce(blocked_since,updated_at)<now()-interval '5 minutes'
               AND coalesce(last_diagnosed_at,'-infinity')<now()-interval '5 minutes')
             OR (state='failed' AND reason IN ('timescale_existing_index','timescale_definition_review','timescale_coverage')
@@ -801,7 +803,9 @@ def diagnose_timescale_stalls(db, cfg, policy):
         evidence = {'reason': job['reason'], 'observed_bytes': target['bytes'], 'chunks': target['chunks'],
             'largest_chunk_bytes': target['largest_chunk'], 'chunk_limit_bytes': policy['max_table_bytes'],
             'disk_free_bytes': free, 'disk_required_bytes': required_disk,
-            'capacity_seconds': capacity, 'previous_estimate_seconds': estimate.get('seconds')}
+            'capacity_seconds': capacity, 'previous_estimate_seconds': estimate.get('seconds'),
+            'cleanup_budget_seconds': detail.get('cleanup_budget_seconds'),
+            'next_attempt_at': job['next_attempt_at']}
         requeue = False
         if job['state'] == 'failed':
             index = fetch_index(db, detail['schema'], detail.get('index'), job['target'])
@@ -1308,13 +1312,18 @@ def timescale_reconcile(db, job, index, policy):
         update_job(db, job, 'failed', 'Inspect valid root with incomplete chunk coverage', 'timescale_coverage')
         return False
     definition_mode = timescale_mode(db) == 'definition'
-    budget = ddl_budget(db, policy, job)
+    cleanup_timeouts = int(detail.get('cleanup_timeouts', 0))
+    cleanup_seconds = min(policy['ddl_timeout_seconds'], 15 * (2 ** min(cleanup_timeouts, 10)))
+    budget = ddl_budget(db, policy, {**job, 'required_seconds': max(job['required_seconds'], cleanup_seconds + 5)})
     if not budget:
         return False
+    cleanup_budget = min(budget, cleanup_seconds)
+    db.execute(f"""UPDATE {SCHEMA}.jobs SET detail=detail||jsonb_build_object(
+        'cleanup_budget_seconds',{cleanup_budget}) WHERE id={job['id']}""")
     update_job(db, job, 'running', 'Removing invalid index before a full rebuild', 'timescale_cleanup')
     try:
         db.execute('BEGIN')
-        db.execute(f"SET LOCAL statement_timeout='{min(15, budget)}s'")
+        db.execute(f"SET LOCAL statement_timeout='{cleanup_budget}s'")
         only = '' if definition_mode else 'ONLY '
         db.execute(f"LOCK TABLE {only}{relation(detail['schema'], detail['table'])} IN SHARE ROW EXCLUSIVE MODE")
         locked_target = db.one(f"SELECT to_regclass({literal(relation(detail['schema'], detail['table']))})::oid AS oid")
@@ -1341,13 +1350,18 @@ def timescale_reconcile(db, job, index, policy):
                 update_job(db, job, 'failed', 'Inspect ambiguous equivalent chunk indexes', 'timescale_definition_review')
                 return True
         db.execute(f"DROP INDEX {relation(detail['schema'], detail['index'])}")
-        db.execute(f"UPDATE {SCHEMA}.jobs SET state='queued',reason='timescale_rebuild',detail=detail-'interrupted_root',"
+        db.execute(f"UPDATE {SCHEMA}.jobs SET state='queued',reason='timescale_rebuild',"
+                   f"detail=detail-ARRAY['interrupted_root','cleanup_timeouts'],"
                    f"next_attempt_at='-infinity',updated_at=clock_timestamp() WHERE id={job['id']}")
         db.execute('COMMIT')
         event(db, 'cleanup_completed', job, 'timescale_rebuild')
     except DatabaseError as error:
         db.execute('ROLLBACK')
-        if retryable(error):
+        if error.sqlstate == '57014':
+            db.execute(f"""UPDATE {SCHEMA}.jobs SET detail=jsonb_set(
+                detail,'{{cleanup_timeouts}}',to_jsonb(({cleanup_timeouts}+1)::int)) WHERE id={job['id']}""")
+            defer_job(db, job, 'timescale_cleanup_timeout', policy, attempted=True)
+        elif retryable(error):
             defer_job(db, job, error.sqlstate, policy, attempted=True)
         else:
             update_job(db, job, 'failed', 'Hypertable index cleanup requires inspection', error.sqlstate)

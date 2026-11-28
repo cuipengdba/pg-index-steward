@@ -82,6 +82,8 @@ pg_index_steward.auto_drop_managed = on
 
 `policy.timescale_build_mib_per_second` 用于按数据量估算初始构建时间。`detail.build_estimate` 和 `detail.build_elapsed_seconds` 可用于调整估算。超出窗口或配置上限时，任务记录 `timescale_budget_policy` 并保留重试资格。
 
+清理已核对归属的无效索引时，首次语句预算为 15 秒。超时后保留原任务并逐次增加预算，最高受 `ddl_timeout_seconds` 和当前维护窗口剩余时间约束。清理过程中可能持有与写入冲突的锁，锁等待仍受 PostgreSQL 执行器的 2 秒限制。
+
 本地默认表空间的行存超表支持以下组合。安装 TimescaleDB 后，再启用 Steward 的索引任务。
 
 | PostgreSQL | TimescaleDB | 构建 |
