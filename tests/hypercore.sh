@@ -179,6 +179,7 @@ same "$(sql -c "SELECT outcome FROM index_steward.hypercore_candidates WHERE tar
 sql -c "INSERT INTO public.auto_events
     SELECT '2026-01-03 UTC'::timestamptz+i*interval '1 second',i,i,md5(i::text)
     FROM generate_series(1,100) i"
+sql -c "ANALYZE public.auto_events"
 sql -c "UPDATE index_steward.hypercore_candidates SET sampled_at=clock_timestamp()-interval '15 seconds'"
 auto_sample
 same "$(sql -c "SELECT outcome FROM index_steward.hypercore_candidates WHERE target='public.auto_events'::regclass")" write_budget
