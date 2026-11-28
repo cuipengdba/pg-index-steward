@@ -66,7 +66,9 @@ same "$(PGDATABASE=steward_upgrade_30 sql "SELECT has_table_privilege('steward_r
 PGDATABASE=steward_upgrade_30 PGUSER=steward_reporter worker --report --days 7 | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]["report"]; assert r["days"] == 7 and r["jobs"]["pending"] == 1 and r["blockers"][0]["reason"] == "55P03"; ts=r["timeseries"]; assert ts["pair"]["support"] == "not_installed" and ts["jobs"][0]["pending"] == 1 and ts["blockers"][0]["reason"] == "55P03"'
 sql 'CREATE DATABASE steward_upgrade_steps' >/dev/null
 PGDATABASE=steward_upgrade_steps sql "CREATE EXTENSION pg_stat_statements; CREATE EXTENSION pg_index_steward VERSION '3.10.0'" >/dev/null
-for minor in {11..20}; do
+current_minor=${version#3.}
+current_minor=${current_minor%%.*}
+for ((minor=11; minor<=current_minor; minor++)); do
     PGDATABASE=steward_upgrade_steps sql "ALTER EXTENSION pg_index_steward UPDATE TO '3.$minor.0'" >/dev/null
 done
 same "$(PGDATABASE=steward_upgrade_steps sql "SELECT extversion FROM pg_extension WHERE extname='pg_index_steward'")" "$version"
