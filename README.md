@@ -13,8 +13,8 @@ PG Index Steward 根据 `pg_stat_statements` 的自然流量统计生成索引�
 从 [GitHub Releases](https://github.com/cuipengdba/pg-index-steward/releases) 下载本机架构的 `.tar.gz`。两个架构包各自包含 PG14、15、16、17、18、19 对应的动态库。Linux 预编译包面向 glibc 环境。自定义 PostgreSQL 二进制 ABI、不同 C 库或系统装载失败时，使用目标实例的 `pg_config` 源码编译。PG14 上游维护已结束。
 
 ```bash
-tar -xzf pg-index-steward-3.20.0-linux-x86_64.tar.gz
-cd pg-index-steward-3.20.0-linux-x86_64
+tar -xzf pg-index-steward-3.30.0-linux-x86_64.tar.gz
+cd pg-index-steward-3.30.0-linux-x86_64
 sudo ./install.sh \
   --pg-config /opt/pgsql/bin/pg_config \
   --data-dir /srv/pgsql/data \
@@ -31,7 +31,7 @@ CREATE EXTENSION IF NOT EXISTS pg_index_steward;
 SELECT * FROM index_steward.settings();
 ```
 
-升级已有实例时，先停止执行器并备份数据库和原安装包，再用新安装包的 `--files-only` 更新文件。安排重启 PostgreSQL 加载新动态库，在各目标数据库执行 `ALTER EXTENSION pg_index_steward UPDATE TO '3.20.0';`，核对配置与 `SELECT * FROM index_steward.status();` 后恢复执行器。执行器版本通过 `pg-index-steward --version` 查看，须与目标数据库中的扩展版本一致。升级 SQL 从 0.1.0 起逐级保留现有策略和队列。回退整个扩展版本时，使用升级前备份恢复扩展的数据库对象和原安装包。
+升级已有实例时，先停止执行器并备份数据库和原安装包，再用新安装包的 `--files-only` 更新文件。安排重启 PostgreSQL 加载新动态库，在各目标数据库执行 `ALTER EXTENSION pg_index_steward UPDATE TO '3.30.0';`，核对配置与 `SELECT * FROM index_steward.status();` 后恢复执行器。执行器版本通过 `pg-index-steward --version` 查看，须与目标数据库中的扩展版本一致。升级 SQL 从 0.1.0 起逐级保留现有策略和队列。回退整个扩展版本时，使用升级前备份恢复扩展的数据库对象和原安装包。
 
 未使用 systemd 时，可以由已有任务管理器执行以下命令，或去掉 `--once` 作为常驻进程。使用 libpq 原有的本机连接参数或认证文件指定目标。
 
@@ -93,7 +93,7 @@ pg_index_steward.auto_drop_managed = on
 
 PG14 与 TimescaleDB 2.8.0 的混合压缩超表可开启 `policy.timescale_legacy_compression` 后显式排队。该组合的索引覆盖行存路径，压缩数据的查询由 TimescaleDB 的压缩执行路径处理。新版按索引定义核对覆盖。中断后若所有等价块索引的归属均能确认，执行器在维护窗口清理无效根索引并安排重建。归属不明确时进入人工审查。
 
-`SELECT * FROM index_steward.timescale_pair_status();` 查看当前 PG 与 TimescaleDB 组合的兼容级别。PG19 尚待 TimescaleDB 上游正式支持和双架构验收。`index_steward.timescale_storage(regclass)` 展示行存、压缩和列存块。
+`SELECT * FROM index_steward.timescale_pair_status();` 查看当前 PG 与 TimescaleDB 组合的兼容级别。GitHub 的 [PG19 兼容工作流](https://github.com/cuipengdba/pg-index-steward/actions/workflows/pg19-timescaledb.yml) 自动检查上游正式版。PG19 尚待 TimescaleDB 上游正式支持和双架构验收。`index_steward.timescale_storage(regclass)` 展示行存、压缩和列存块。
 
 ### Hypercore 列存优化
 
@@ -105,17 +105,21 @@ PG16–18 与 TimescaleDB 2.32.1 支持以下列存变更。DBA 先设置超表�
 | `queue_hypercore_sparse(regclass,name,name)` | 为后续转换设置 Bloom 等值列和 minmax 范围列。已有显式稀疏配置交由 DBA 审核 |
 | `queue_hypercore_rebuild(regclass)` | 在稀疏配置任务完成后，逐块原位重建已有列存块的元数据 |
 | `queue_hypercore_layout(regclass,name,name)` | 设置单列 `segmentby` 和单列 `orderby`，将已有列存块逐块转换到新布局 |
-| `approve_hypercore_rollback(bigint)` | 对进入退化审核的布局任务，排队恢复原布局并逐块处理已受影响的列存块 |
+| `approve_hypercore_rollback(bigint)` | 对进入退化审核的列存任务，排队恢复原配置并逐块处理已受影响的列存块 |
 
-开启 `policy.hypercore_validate_batches` 后，布局任务转换首块并等待自然流量验收。达到采样条件后，执行器按可比调用量评估每次耗时和读块，证据满足阈值时恢复后续块。样本不足时保持等待。变更前后配置、块进度及回退状态可在任务队列中核对。
+同时启用 `hypercore_changes` 和 `hypercore_auto`，并配置 `policy.allowed_tables` 后，执行器可针对高选择率等值列和范围列，自动排队并逐块构建 Bloom 与 minmax。候选需有可用的列统计。写入超过 `hypercore_max_write_rows_per_second`、存在显式稀疏配置或收益证据不足时，执行器记录筛选原因。
 
-隔离测试在 PG18.7 与 TimescaleDB 2.32.1 上，对 16 万行数据原位更新稀疏索引。每条原 SQL 热身 10 次，测量 100 次执行时间。一次运行中，Bloom 等值查询的执行 P95 从 9.929 ms 降至 1.445 ms，minmax 范围查询从 0.996 ms 降至 0.134 ms。两条查询结果一致。该数据用于验证测试负载，生产效果以自然流量实测为准。
+开启 `hypercore_validate_batches` 后，布局任务和自动稀疏索引任务先处理首块，再按自然流量的每次耗时、读块、WAL 和压缩块空间增幅验证。样本不足时继续采集。开启 `hypercore_auto_rollback` 后，持续退化且符合授权时在维护窗口恢复原配置和已变更块。两个自动列存开关均默认关闭。
+
+百万行和千万行混合行列存结果见 [隔离测试报告](BENCHMARKS.md)。业务查询收益可通过自然流量判定。
 
 主备切换后，执行器在 `failover_grace_seconds` 到期后重新核对超表索引。任务记录和索引需要已回放到新主库。隔离测试先停止旧主库，再提升物理备库并验证待恢复索引的全量覆盖。生产的旧主库隔离由高可用系统处理。
 
 自建超表索引使用根和块的扫描计数判断连续闲置，块集合变化会重新计时。`policy.timescale_retirement` 和 `pg_index_steward.auto_drop_managed` 共同控制清理。带副本的实例可显式开启 `policy.timescale_replica_retirement`，仅支持已登记且证据完整的直连物理副本。`protect_index` 可保护定期查询所用的根索引和块索引。清理使用普通 `DROP INDEX`，锁等待上限为 250 毫秒，单条语句上限为 3 秒。
 
 `pg-index-steward --queue --page-size 50` 显示任务状态、阻塞原因、下次重试时间与已覆盖块数。翻页时用 `--after-id` 传入上一页最后一个任务 ID。`policy.ddl_per_cycle` 默认为 1，可配置为 1–10，执行仍受每日配额和维护窗口限制。
+
+`SELECT * FROM index_steward.timeseries_stalls();` 可读取长期受阻任务的空间需求、最大块、窗口容量与索引归属证据。锁、磁盘和回放条件恢复后沿用原任务 ID。索引归属无法确认时保留索引，等待 DBA 核对。
 
 HypoPG 1.4.5 的源码随插件编译进 `pg_index_steward.so`。`index_steward.policy.use_hypopg` 默认开启。对部分普通表候选，在执行器连接内以生成的等值模板比较普通 `EXPLAIN` 计划。`detail.plan_evidence` 包含优化器成本与是否使用候选索引。该结果用于理解候选，真实业务效果以建成后的自然流量衡量。
 
@@ -163,7 +167,7 @@ pg-index-steward --report --days 30 --service primary_a --service primary_b
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify pg-index-steward-3.20.0-linux-x86_64.tar.gz \
+gh attestation verify pg-index-steward-3.30.0-linux-x86_64.tar.gz \
   --repo cuipengdba/pg-index-steward --bundle provenance.jsonl \
   --custom-trusted-root trusted_root.jsonl
 ```
