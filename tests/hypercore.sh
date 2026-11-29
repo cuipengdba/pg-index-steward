@@ -170,6 +170,16 @@ try:
         assert shape, predicate
         deltas.append({'calls': 100, 'elapsed': 3000, 'candidate_shape': shape})
     steward['propose_hypercore'](db, deltas, db.one('SELECT * FROM index_steward.policy WHERE singleton'))
+    if 'hypercore_sparse_choice' in steward:
+        columns = [dict(attname='payload', type=25, n_distinct=200, null_frac=0, correlation=0),
+                   dict(attname='reading', type=23, n_distinct=200, null_frac=0, correlation=.1)]
+        scores = {'equal': {'payload': 30}, 'range': {'reading': 90}}
+        choose = steward['hypercore_sparse_choice']
+        assert choose(columns, {}, scores) == ('payload', None)
+        assert choose(columns[1:], {}, scores) == (None, None)
+        columns[1]['correlation'] = .95
+        assert choose(columns[1:], {}, scores) == (None, 'reading')
+        assert choose(columns, {'orderby': 'reading DESC'}, scores) == ('payload', None)
 finally:
     db.close()
 PY

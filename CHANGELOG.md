@@ -1,4 +1,8 @@
-# PG Index Steward 3.34.0
+# PG Index Steward 3.35.0
+
+- 分别筛选 Bloom 和 minmax，并允许应用其中一项。低相关性的范围列不自动排队，候选保留收益评分。
+
+## 3.34.0
 
 - 增加 TimescaleDB 只读升级预检。显示已安装版本、目标版本、已安装的升级脚本路径及 Steward 验证状态。
 

@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.34.0'
+VERSION = '3.35.0'
 
 
 class DatabaseError(RuntimeError):
@@ -1120,6 +1120,23 @@ def hypercore_candidate_outcome(db, target, outcome):
         event(db, 'hypercore_candidate', reason=f'{outcome} {rows[0]}')
 
 
+def hypercore_sparse_choice(columns, config, scores):
+    segmented = {field.strip().strip('"') for field in (config.get('segmentby') or '').split(',')}
+    ordered = {field.strip().split(' ')[0].strip('"') for field in (config.get('orderby') or '').split(',')}
+    eligible = [c for c in columns if c['attname'] not in segmented | ordered and c['null_frac'] < .25
+                and (c['n_distinct'] >= 100 or c['n_distinct'] <= -.10)]
+    bloom = [c['attname'] for c in eligible if c['attname'] in scores['equal']
+             and c['type'] in (20, 21, 23, 25, 1043, 2950)]
+    ranged = [c['attname'] for c in eligible if c['attname'] in scores['range']
+              and c['type'] in (20, 21, 23, 1082, 1114, 1184) and abs(c['correlation'] or 0) >= .6]
+    choices = [(scores['equal'].get(equal, 0) + scores['range'].get(bounds, 0), equal, bounds)
+               for equal in [None, *bloom] for bounds in [None, *ranged] if equal != bounds]
+    if not choices:
+        return None, None
+    _, equal, bounds = max(choices, key=lambda pair: (pair[0], pair[1] or '', pair[2] or ''))
+    return equal, bounds
+
+
 def propose_hypercore(db, deltas, policy):
     if (policy['paused'] or not policy['hypercore_changes'] or not policy['hypercore_auto']
             or not policy['allowed_tables']):
@@ -1177,30 +1194,22 @@ def propose_hypercore(db, deltas, policy):
         if any(entry.get('source') == 'config' for entry in config['sparse_indexes'] or []):
             hypercore_candidate_outcome(db, target, 'existing_sparse_layout')
             continue
-        columns = db.rows(f"""SELECT DISTINCT ON (s.attname) s.attname,s.n_distinct,s.null_frac,a.atttypid::bigint AS type
+        columns = db.rows(f"""SELECT DISTINCT ON (s.attname) s.attname,s.n_distinct,s.null_frac,s.correlation,a.atttypid::bigint AS type
             FROM pg_stats s JOIN pg_attribute a ON a.attrelid={target} AND a.attname=s.attname
             WHERE s.schemaname={literal(schema)} AND s.tablename={literal(table)} AND NOT a.attisdropped
             ORDER BY s.attname,s.inherited DESC""")
-        segmented = {field.strip().strip('"') for field in (config.get('segmentby') or '').split(',')}
-        ordered = {field.strip().split(' ')[0].strip('"') for field in (config.get('orderby') or '').split(',')}
-        bloom = [c['attname'] for c in columns if c['attname'] in scores['equal'] and c['attname'] not in segmented
-                 and c['type'] in (20, 21, 23, 25, 1043, 2950) and c['null_frac'] < .25
-                 and (c['n_distinct'] >= 100 or c['n_distinct'] <= -.10)]
-        ranged = [c['attname'] for c in columns if c['attname'] in scores['range'] and
-                  c['attname'] not in segmented | ordered and c['type'] in (20, 21, 23, 1082, 1114, 1184)
-                  and (c['n_distinct'] >= 100 or c['n_distinct'] <= -.10)]
-        pairs = [(equal, bounds) for equal in bloom for bounds in ranged if equal != bounds]
-        if not pairs:
+        equal, bounds = hypercore_sparse_choice(columns, config, scores)
+        if equal is None and bounds is None:
             hypercore_candidate_outcome(db, target, 'low_selectivity_or_covered')
             continue
-        equal, bounds = max(pairs, key=lambda pair: (scores['equal'][pair[0]] + scores['range'][pair[1]], pair))
         db.execute('BEGIN')
         try:
             job = db.one(f"""SELECT {SCHEMA}.queue_hypercore_sparse(
                 {target}::regclass,{literal(equal)}::name,{literal(bounds)}::name) AS id""")
             if job['id']:
                 db.execute(f"""UPDATE {SCHEMA}.jobs SET detail=detail||
-                    '{{"source":"hypercore_workload"}}'::jsonb WHERE id={job['id']}""")
+                    {json_value({'source': 'hypercore_workload', 'sparse_scores': {'bloom': scores['equal'].get(equal), 'minmax': scores['range'].get(bounds)}})}
+                    WHERE id={job['id']}""")
                 hypercore_candidate_outcome(db, target, 'queued_sparse')
             db.execute('COMMIT')
         except DatabaseError:
@@ -1907,7 +1916,8 @@ def hypercore_configure(db, job, cfg, policy):
         options = (f"timescaledb.segmentby={ddl_value(identifier(detail['segmentby']))},"
                    f"timescaledb.orderby={ddl_value(identifier(detail['orderby']))}")
     else:
-        sparse = f"bloom({identifier(detail['bloom'])}), minmax({identifier(detail['minmax'])})"
+        sparse = ', '.join(f"{method}({identifier(detail[key])})"
+                           for method, key in (('bloom','bloom'), ('minmax','minmax')) if detail.get(key))
         options = f'timescaledb.compress_index={ddl_value(sparse)}'
     if layout or not rollback:
         alter = f'SET ({options})'
