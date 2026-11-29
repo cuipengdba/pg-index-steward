@@ -10,7 +10,7 @@ large_resource=false
 case "$size" in
     smoke|full) ;;
     resource) large_resource=true; minimum_gib=50; chunk_count=512; rows_per_chunk=53000 ;;
-    resource-smoke) large_resource=true; minimum_gib=0; chunk_count=16; rows_per_chunk=128; minimum_free_mib=128 ;;
+    resource-smoke) large_resource=true; minimum_gib=0; chunk_count=16; rows_per_chunk=128; minimum_free_mib=512 ;;
     resource100) large_resource=true; minimum_gib=100; chunk_count=1024; rows_per_chunk=53000; minimum_free_mib=$((450*1024)) ;;
     resource250) large_resource=true; minimum_gib=250; chunk_count=2048; rows_per_chunk=65000; minimum_free_mib=$((1100*1024)) ;;
     resource500) large_resource=true; minimum_gib=500; chunk_count=4096; rows_per_chunk=65000; minimum_free_mib=$((2200*1024)) ;;
@@ -304,6 +304,13 @@ EOF
     check "$(sql -c "SELECT pg_last_wal_replay_lsn()>='$lsn'::pg_lsn")" t
     if $large_resource; then
         export PGHOST="$old_socket"
+        if [[ $size == resource-smoke ]]; then
+            # Recycle WAL from the delay injection before admitting the next build.
+            sql -c 'CHECKPOINT'
+            free=$(df -B1 --output=avail "$primary" | tail -1)
+            required=$(sql -c 'SELECT min_free_bytes+timescale_min_wal_free_bytes FROM index_steward.policy')
+            check "$((free >= required))" 1
+        fi
         sleep 1.1
         committed_chunks=0
         validation_log="$tmp/primary.log"
@@ -330,7 +337,11 @@ EOF
                 [[ -z $victim ]] || break
                 sleep .2
             done
-            [[ $victim =~ ^[0-9]+$ ]]
+            if [[ ! $victim =~ ^[0-9]+$ ]]; then
+                sql -c "SELECT state,reason,detail->'resource_check' FROM index_steward.jobs WHERE id=$job" >&2
+                printf 'The interrupted build did not reach the target chunk lock\n' >&2
+                exit 1
+            fi
             check "$(sql -c "SELECT pg_terminate_backend($victim,5000)")" t
             wait "$worker_pid" || true
             check "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$job")" running
