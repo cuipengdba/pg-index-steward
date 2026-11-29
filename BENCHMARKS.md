@@ -1,5 +1,9 @@
 # 时序查询与恢复验收
 
+## v4.0 断点恢复
+
+在专用测试实例设置 `PGIS_HYPERCORE_RUN_ID` 后重新运行 `tests/hypercore-large.sh` 可继续同一份数据和测试参数。每个数据块与它的行数记录在同一事务提交，采样只保存完整批次。`PGIS_TEST_MAX_LOAD`、`PGIS_TEST_MIN_MEMORY_MIB` 和 `PGIS_TEST_DISK_FLOOR_BYTES` 分别控制主机一分钟负载、可用内存和磁盘余量。`PGIS_HYPERCORE_RETRY_SECONDS` 可设置资源恢复的自动复查间隔。测试结束后可在停止隔离实例的情况下清理对应的检查点目录。
+
 ## v3.41.0–v3.50.0 验收进度
 
 | 验收项目 | 已观察结果 |
