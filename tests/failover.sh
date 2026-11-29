@@ -147,7 +147,9 @@ SQL
         check "$(sql -c "SELECT count(*) FROM show_chunks('public.events')")" "$chunks"
         sql -c "UPDATE index_steward.policy SET timescale_build_mib_per_second=128,ddl_timeout_seconds=14400"
         if [[ $size == resource-smoke ]]; then
-            sql -c "UPDATE index_steward.policy SET timescale_min_wal_free_bytes=16777216,failover_grace_seconds=0"
+            # The data guard must trigger while both servers can still allocate WAL.
+            sql -c "UPDATE index_steward.policy SET min_free_bytes=125829120,
+                timescale_min_wal_free_bytes=16777216,failover_grace_seconds=0"
         fi
         sql -c 'CHECKPOINT'
     fi
@@ -239,9 +241,10 @@ if [[ $mode == scale ]]; then
         original="SELECT count(*),min(ts) FROM public.events WHERE device=42 AND ts>='2025-01-05 UTC' AND ts<'2025-01-07 UTC'"
         expected=$(sql -c "$original")
         free=$(df -B1 --output=avail "$primary" | tail -1)
-        slack=$((free - 2*bytes))
+        guard=$(sql -c "SELECT greatest(min_free_bytes,2*$bytes) FROM index_steward.policy")
+        slack=$((free - guard))
         # Keep room for PostgreSQL bookkeeping while forcing the data guard to fail.
-        if ((slack > 0)); then fallocate -l "$((slack + bytes/4))" "$primary.filler"; fi
+        if ((slack > 0)); then fallocate -l "$((slack + guard/16))" "$primary.filler"; fi
         cycle
         check "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$job")" queued:disk_headroom
         sql -c "SELECT detail->'resource_check' FROM index_steward.jobs WHERE id=$job"

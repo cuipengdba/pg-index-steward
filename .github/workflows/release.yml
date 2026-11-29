@@ -105,7 +105,7 @@ jobs:
           else
             if [[ $FIXTURE_PG == 18.* ]]; then
               disk_fixture=$(mktemp -d /tmp/pgis-volume.XXXXXX)
-              sudo mount -t tmpfs -o size=256m,mode=0700,uid="$(id -u)",gid="$(id -g)" tmpfs "$disk_fixture"
+              sudo mount -t tmpfs -o size=384m,mode=0700,uid="$(id -u)",gid="$(id -g)" tmpfs "$disk_fixture"
               trap 'sudo umount "$disk_fixture"; rmdir "$disk_fixture"' EXIT
               PGIS_DISK_FIXTURE="$disk_fixture" bash tests/timescale-matrix.sh "$pgconfig" "$FIXTURE_TS" "$FIXTURE_EXPERIMENTAL"
             else
