@@ -375,6 +375,7 @@ PY
         setting auto_drop_existing on
         reload
         sleep 1.1
+        sql 'UPDATE index_steward.policy SET auto_analyze=false' >/dev/null
         worker --observe-only
         sql "UPDATE index_steward.index_usage SET idle_since=now()-interval '61 days' WHERE index_oid='public.coverage_predecessor'::regclass" >/dev/null
         worker
