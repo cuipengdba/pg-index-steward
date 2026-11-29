@@ -112,6 +112,20 @@ if [[ $version == 2.32.1 ]]; then
     grep -q 'stall_recheck_ready' "$tmp/server.log"
 fi
 if [[ $version == 2.32.1 ]]; then
+    has_wal_policy=$(sql -c "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='index_steward.policy'::regclass AND attname='timescale_min_wal_free_bytes')")
+    if [[ $has_wal_policy == t ]]; then
+        # Pin the requested WAL reserve above the actual free capacity. The
+        # same job must become runnable when the required capacity changes.
+        goodjob=$(sql -c "UPDATE index_steward.policy SET timescale_min_wal_free_bytes=9223372036854775807;
+            SELECT index_steward.queue_timescale_index('public.matrix_events',ARRAY['ts','device']::name[],'btree')")
+        worker
+        same "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$goodjob")" queued:timescale_wal_headroom
+        sql -c "UPDATE index_steward.policy SET timescale_min_wal_free_bytes=0"
+        sleep 1.1
+        worker
+        same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$goodjob")" done:4
+        grep -q 'blocker_cleared.*timescale_wal_headroom' "$tmp/server.log"
+    fi
     sql -c "ALTER TABLE public.matrix_events SET (timescaledb.enable_columnstore=true,timescaledb.segmentby='device',timescaledb.orderby='ts');"
     sql -c "SELECT compress_chunk(chunk) FROM (SELECT show_chunks('public.matrix_events') AS chunk LIMIT 1) s"
     same "$(sql -c "SELECT string_agg(storage||':'||n,',' ORDER BY storage) FROM (SELECT storage,count(*) n FROM index_steward.timescale_storage('public.matrix_events') GROUP BY storage) s")" columnstore:1,rowstore:3
