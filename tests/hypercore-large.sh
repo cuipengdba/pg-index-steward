@@ -191,12 +191,18 @@ if [[ $optimization != layout ]]; then
     fi
     job=$(queue_once rebuild "index_steward.queue_hypercore_rebuild('public.scale_events')")
 fi
-for ((i=0; i<=column_chunks; i++)); do
+# Layout jobs can require one configuration cycle, all chunk cycles, and final verification.
+for ((i=0; i<column_chunks+2; i++)); do
     [[ $(sql -c "SELECT state FROM index_steward.jobs WHERE id=$job") == done ]] && break
     guard
     worker
 done
-[[ $(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$job") == "done:$column_chunks" ]]
+job_result=$(sql -c "SELECT state||':'||coalesce(jsonb_array_length(detail->'completed_chunks'),0) FROM index_steward.jobs WHERE id=$job")
+if [[ $job_result != "done:$column_chunks" ]]; then
+    sql -c "SELECT state,reason,next_attempt_at FROM index_steward.jobs WHERE id=$job" >&2
+    printf 'Expected hypercore job %s to complete %s chunks, got %s\n' "$job" "$column_chunks" "$job_result" >&2
+    exit 1
+fi
 case "$optimization" in
     combined|bloom)
         [[ $(sql -c "SELECT count(*) FROM timescaledb_information.chunk_columnstore_settings
