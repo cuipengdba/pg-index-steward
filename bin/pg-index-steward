@@ -32,7 +32,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.44.0'
+VERSION = '3.45.0'
 
 
 class DatabaseError(RuntimeError):
@@ -2535,6 +2535,15 @@ def recover_jobs(db, policy):
             defer_job(db, job, 'hypercore_worker_interrupted', policy)
             continue
         if detail.get('timescale') and job['action'] == 'create':
+            # The client can exit while its old backend is still working. A promoted
+            # primary may also reuse a PID, so verify the timeline and backend start.
+            if (job['execution_pid'] and job['execution_backend_start'] and
+                    (detail.get('build_epoch') is None or detail['build_epoch'] == policy['primary_epoch']) and
+                    db.one(f"""SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid={job['execution_pid']}
+                       AND datname=current_database() AND application_name='pg-index-steward'
+                       AND backend_start={literal(job['execution_backend_start'])}::timestamptz) AS active""")['active']):
+                event(db, 'recovery_waiting', job, 'build_backend_active')
+                continue
             idx = fetch_index(db, detail['schema'], detail['index'], job['target'])
             if idx and not detail.get('interrupted_root') and detail.get('build_intent') == detail['index']:
                 marker = {key: idx[key] for key in ('oid', 'fingerprint')}

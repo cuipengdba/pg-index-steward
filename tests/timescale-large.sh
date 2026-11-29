@@ -117,6 +117,21 @@ interrupt_at() {
         same "$(sql -c "SELECT state||':'||wait_event_type||':'||committed_chunks||':'||coverage_source
             FROM index_steward.timescale_job_progress($interrupted)")" "running:Lock:$position:live_catalog"
     fi
+    if [[ $(sql -c "SELECT col_description('index_steward.jobs'::regclass,attnum) LIKE 'Matched together%' FROM pg_attribute WHERE attrelid='index_steward.jobs'::regclass AND attname='execution_backend_start'") == t ]]; then
+        python3 - "$root/bin/pg-index-steward" "$lib/libpq.so.5" "$interrupted" <<'PY'
+import runpy
+import sys
+
+steward = runpy.run_path(sys.argv[1])
+db = steward['Database'](sys.argv[2], '')
+try:
+    steward['recover_jobs'](db, db.one('SELECT * FROM index_steward.policy'))
+    assert db.one(f'SELECT state FROM index_steward.jobs WHERE id={int(sys.argv[3])}')['state'] == 'running'
+finally:
+    db.close()
+PY
+        grep -q '"event":"recovery_waiting".*"reason":"build_backend_active"' "$tmp/server.log"
+    fi
     same "$(sql -c "SELECT pg_terminate_backend($victim)")" t
     wait "$worker_pid" || true
     same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$interrupted")" running
