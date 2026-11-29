@@ -279,9 +279,38 @@ if [[ ${PGIS_HYPERCORE_CANARY_REGRESSION:-0} == 1 ]]; then
     feed_canary 1 3 3 3
     same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" regression_review
     worker
-    worker
-    worker
-    worker
+    if [[ $(sql -c "SELECT col_description('index_steward.jobs'::regclass,attnum) LIKE '%transactional Hypercore%' FROM pg_attribute WHERE attrelid='index_steward.jobs'::regclass AND attname='execution_pid'") == t ]]; then
+        rollback_job=$(sql -c "SELECT id FROM index_steward.jobs WHERE detail->>'source_job'='$auto_job'")
+        # The layout has been restored at the root. Interrupt the first chunk
+        # while it waits for a lock so the transaction cannot have committed.
+        locked_chunk=$(sql -c "SELECT chunk::regclass FROM timescaledb_information.chunk_columnstore_settings
+            WHERE hypertable='public.auto_events'::regclass AND index::text LIKE '%bloom%' ORDER BY chunk::oid LIMIT 1")
+        coproc rollback_locker { sql; }
+        locker_pid=$rollback_locker_PID
+        exec {lock_in}>&"${rollback_locker[1]}" {lock_out}<&"${rollback_locker[0]}"
+        printf '%s\n' 'BEGIN;' "LOCK TABLE $locked_chunk IN SHARE MODE;" "SELECT 'locked';" >&"$lock_in"
+        read -r -t 10 -u "$lock_out" locked
+        same "$locked" locked
+        worker >"$tmp/rollback-worker.log" 2>&1 &
+        interrupted_worker=$!
+        victim=''
+        for _ in {1..40}; do
+            victim=$(sql -c "SELECT a.pid FROM index_steward.jobs j JOIN pg_stat_activity a ON a.pid=j.execution_pid
+                WHERE j.id=$rollback_job AND a.wait_event_type='Lock'")
+            [[ -z $victim ]] || break
+            sleep .025
+        done
+        [[ $victim =~ ^[0-9]+$ ]]
+        same "$(sql -c "SELECT pg_terminate_backend($victim,5000)")" t
+        wait "$interrupted_worker" || true
+        same "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$rollback_job")" running:0
+        printf '%s\n' 'ROLLBACK;' '\q' >&"$lock_in"
+        wait "$locker_pid"
+        "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
+        worker
+        grep -q '"event":"recovery_queued".*"reason":"hypercore_worker_interrupted"' "$tmp/server.log"
+    fi
+    for _ in {1..3}; do worker; done
     same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" rolled_back
     same "$(sql -c "SELECT detail->'before'=index_steward.hypercore_settings(target) FROM index_steward.jobs WHERE id=$auto_job")" t
     same "$(sql -c "SELECT count(*) FROM timescaledb_information.chunk_columnstore_settings

@@ -32,7 +32,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.47.0'
+VERSION = '3.48.0'
 
 
 class DatabaseError(RuntimeError):
@@ -846,7 +846,8 @@ def event(db, name, job=None, reason=None, retry_at=None):
 def update_job(db, job, state, message, reason=None):
     if state == 'running' and db.cluster_budget:
         db.cluster_budget.claim(db)
-    tracks_execution = state == 'running' and job['action'] == 'create' and job['detail'].get('timescale', False)
+    tracks_execution = (state == 'running' and job['action'] == 'create' and
+                        (job['detail'].get('timescale') or job['detail'].get('hypercore')))
     execution_pid = 'pg_backend_pid()' if tracks_execution else 'NULL'
     execution_start = '(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())' if tracks_execution else 'NULL'
     db.execute(f"""WITH changed AS (UPDATE {SCHEMA}.jobs SET state={literal(state)},message={literal(message)},
@@ -2531,19 +2532,25 @@ def emit_alerts(db):
 def recover_jobs(db, policy):
     for job in db.rows(f"SELECT * FROM {SCHEMA}.jobs WHERE state='running'"):
         detail = job['detail']
+        # The client can exit while its backend is finishing a transaction.
+        # A promoted primary can reuse a PID, so also match its startup timestamp.
+        if (job['execution_pid'] and job['execution_backend_start'] and
+                (not detail.get('timescale') or detail.get('build_epoch') in (None, policy['primary_epoch'])) and
+                db.one(f"""SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid={job['execution_pid']}
+                    AND datname=current_database() AND application_name='pg-index-steward'
+                    AND backend_start={literal(job['execution_backend_start'])}::timestamptz) AS active""")['active']):
+            event(db, 'recovery_waiting', job, 'build_backend_active')
+            continue
         if detail.get('hypercore'):
-            defer_job(db, job, 'hypercore_worker_interrupted', policy)
+            # Settings, rebuild progress, and the actual columnstore operation
+            # commit together. The surviving state is the restart point.
+            db.execute(f"""UPDATE {SCHEMA}.jobs SET state='queued', reason='hypercore_worker_interrupted',
+                message='Reconciling columnstore maintenance', next_attempt_at=clock_timestamp(),
+                execution_pid=NULL, execution_backend_start=NULL, updated_at=clock_timestamp()
+                WHERE id={job['id']}""")
+            event(db, 'recovery_queued', job, 'hypercore_worker_interrupted')
             continue
         if detail.get('timescale') and job['action'] == 'create':
-            # The client can exit while its old backend is still working. A promoted
-            # primary may also reuse a PID, so verify the timeline and backend start.
-            if (job['execution_pid'] and job['execution_backend_start'] and
-                    (detail.get('build_epoch') is None or detail['build_epoch'] == policy['primary_epoch']) and
-                    db.one(f"""SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid={job['execution_pid']}
-                       AND datname=current_database() AND application_name='pg-index-steward'
-                       AND backend_start={literal(job['execution_backend_start'])}::timestamptz) AS active""")['active']):
-                event(db, 'recovery_waiting', job, 'build_backend_active')
-                continue
             idx = fetch_index(db, detail['schema'], detail['index'], job['target'])
             if idx and not detail.get('interrupted_root') and detail.get('build_intent') == detail['index']:
                 marker = {key: idx[key] for key in ('oid', 'fingerprint')}
