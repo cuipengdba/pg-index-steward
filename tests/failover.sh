@@ -173,6 +173,16 @@ if [[ $mode == scale ]]; then
     done
     check "$(sql -c "$streaming")" t
     job=$(sql -c "SELECT index_steward.queue_timescale_index('public.events',ARRAY['device','ts']::name[])")
+    chain=$(sql -c "SELECT to_regclass('index_steward.steward_blocker_checks') IS NOT NULL")
+    if [[ $chain == t && $size == smoke ]]; then
+        sql -c "UPDATE index_steward.policy SET timescale_max_retained_wal_bytes=1048576;
+                SELECT lsn FROM pg_create_physical_replication_slot('steward_held_wal',true)" >/dev/null
+        sql -c "SELECT count(pg_logical_emit_message(false,'steward-slot',repeat('w',1048576))) FROM generate_series(1,4)" >/dev/null
+        cycle
+        check "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$job")" queued:timescale_retained_wal
+        cycle
+        sleep 1.1
+    fi
     if [[ $size == resource ]]; then
         original="SELECT count(*),min(ts) FROM public.events WHERE device=42 AND ts>='2025-01-05 UTC'"
         expected=$(sql -c "$original")
@@ -198,6 +208,9 @@ if [[ $mode == scale ]]; then
     if [[ $size != resource ]]; then sql -c "SELECT drop_chunks('public.events',older_than=>'2025-01-02 UTC'::timestamptz)"; fi
     check "$(sql -c "SELECT EXISTS(SELECT FROM pg_stat_replication WHERE application_name='steward_reader'
         AND pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)>67108864)")" t
+    if [[ $chain == t && $size == smoke ]]; then
+        sql -c "SELECT pg_drop_replication_slot('steward_held_wal')"
+    fi
     if [[ $size != resource ]]; then
         cat >"$tmp/events.sql" <<'EOF'
 SELECT count(*) FROM public.events WHERE ts >= '2025-01-03 UTC' AND ts < '2025-01-04 UTC' AND device=12;
@@ -208,6 +221,9 @@ EOF
     fi
     cycle
     check "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$job")" queued:replication_lag
+    if [[ $chain == t && $size == smoke ]]; then
+        grep -q '"event":"blocker_changed".*"reason":"timescale_retained_wal->replication_lag"' "$tmp/primary.log"
+    fi
     if [[ $size != resource ]]; then wait "$load_pid"; fi
     PGHOST="$tmp/standby-sock" sql -c "SELECT pg_wal_replay_resume()" >/dev/null
     lsn=$(sql -c 'SELECT pg_current_wal_flush_lsn()')

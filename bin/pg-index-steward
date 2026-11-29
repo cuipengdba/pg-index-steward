@@ -32,7 +32,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.42.0'
+VERSION = '3.43.0'
 
 
 class DatabaseError(RuntimeError):
@@ -890,10 +890,33 @@ def recheck_blockers(db, cfg, policy):
         AND coalesce(blocker_checked_at,updated_at)<clock_timestamp()-interval '1 second'
         ORDER BY coalesce(blocker_checked_at,updated_at),id LIMIT 50""")
     free_bytes = None
+    resource_reasons = ('disk_headroom', 'timescale_wal_headroom', 'timescale_retained_wal')
     for job in jobs:
         reason, target = job['reason'], int(job['target'])
-        if reason in ('long_transaction', 'replication_lag'):
+        check_hypertable = (job['detail'].get('timescale') and job['action'] == 'create' and
+                            reason in (*resource_reasons, '55P03', 'long_transaction', 'replication_lag'))
+        if check_hypertable:
+            if not timescale_supported(db):
+                continue
             guards = protect(db, job)
+            if not guards['no_long_xact']:
+                blocker = 'long_transaction'
+            elif not guards['replication_healthy']:
+                blocker = 'replication_lag'
+            else:
+                inventory = timescale_inventory(db, job)
+                blocker = None
+                if inventory:
+                    blocker, evidence = timescale_resources(db, cfg, policy, inventory)
+                    db.execute(f"UPDATE {SCHEMA}.jobs SET detail=jsonb_set(detail,'{{resource_check}}',"
+                               f"{json_value(evidence)}) WHERE id={job['id']}")
+            if blocker and blocker != reason:
+                event(db, 'blocker_changed', job, f'{reason}->{blocker}')
+                defer_job(db, job, blocker, policy)
+                continue
+        if reason in ('long_transaction', 'replication_lag'):
+            if not check_hypertable:
+                guards = protect(db, job)
             ready = guards['no_long_xact'] if reason == 'long_transaction' else guards['replication_healthy']
         elif reason in ('hypercore_catalog_changed','hypercore_worker_interrupted'):
             ready = job['detail'].get('hypercore', False)
@@ -913,10 +936,8 @@ def recheck_blockers(db, cfg, policy):
                     UNION SELECT {chunk_oid}::oid
                     UNION SELECT inhrelid FROM pg_inherits WHERE inhparent={target}{children}
                 )) AS ready""")['ready']
-        elif (reason in ('disk_headroom','timescale_wal_headroom','timescale_retained_wal')
-              and job['detail'].get('timescale') and job['action'] == 'create' and timescale_supported(db)):
-            inventory = timescale_inventory(db, job)
-            ready = inventory is not None and timescale_resources(db, cfg, policy, inventory)[0] is None
+        elif reason in resource_reasons and check_hypertable:
+            ready = blocker is None
         elif reason == 'disk_headroom' and not job['detail'].get('partition'):
             inventory = timescale_inventory(db, job) if job['detail'].get('timescale') and timescale_supported(db) else None
             bytes_needed = job['detail'].get('active_chunk_bytes') or (inventory['bytes'] if inventory else db.one(f"""SELECT coalesce((SELECT
