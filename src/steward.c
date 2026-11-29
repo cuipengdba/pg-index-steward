@@ -25,7 +25,7 @@ steward_lock_index(PG_FUNCTION_ARGS)
 }
 
 #if PG_VERSION_NUM >= 190000
-PG_MODULE_MAGIC_EXT(.name = "pg_index_steward", .version = "3.36.0");
+PG_MODULE_MAGIC_EXT(.name = "pg_index_steward", .version = "3.37.0");
 #else
 PG_MODULE_MAGIC;
 #endif
@@ -193,6 +193,7 @@ select_candidates(SelectStmt *stmt, StringInfo result, bool *first)
 {
 	RangeVar *rel;
 	Predicates pred = {0};
+	const char *order = NULL;
 	int i;
 
 	if (stmt->withClause || stmt->intoClause || stmt->lockingClause)
@@ -239,14 +240,16 @@ select_candidates(SelectStmt *stmt, StringInfo result, bool *first)
 	pred.alias = rel->alias ? rel->alias->aliasname : NULL;
 	pred.relation = rel->relname;
 	collect(stmt->whereClause, &pred);
+	if (stmt->limitCount && list_length(stmt->sortClause) == 1 && !stmt->groupClause && !stmt->distinctClause)
+	{
+		SortBy *sort = linitial_node(SortBy, stmt->sortClause);
+
+		if (sort->sortby_dir != SORTBY_USING)
+			order = column_name(sort->node, &pred);
+	}
 	if (pred.n_eq == 0 && (!pred.range || pred.ambiguous_range))
 	{
-		if (stmt->limitCount && list_length(stmt->sortClause) == 1 && !stmt->groupClause && !stmt->distinctClause)
-		{
-			SortBy *sort = linitial_node(SortBy, stmt->sortClause);
-			if (sort->sortby_dir != SORTBY_USING)
-				append_advisory(rel, column_name(sort->node, &pred), result, first);
-		}
+		append_advisory(rel, order, result, first);
 		return;
 	}
 	if (!*first)
@@ -268,6 +271,11 @@ select_candidates(SelectStmt *stmt, StringInfo result, bool *first)
 		escape_json(result, pred.range);
 	else
 		appendStringInfoString(result, "null");
+	if (order)
+	{
+		appendStringInfoString(result, ",\"order\":");
+		escape_json(result, order);
+	}
 	appendStringInfoChar(result, '}');
 }
 

@@ -302,4 +302,59 @@ SQL
     sql "SELECT index_steward.set_paused(false)" >/dev/null
     same "$(sql 'SELECT paused FROM index_steward.policy')" f
 fi
+if [[ $(sql "SELECT to_regclass('index_steward.covering_write_samples') IS NOT NULL") == t ]]; then
+    psql -q <<'SQL'
+CREATE TABLE public.coverage_fixture(device int NOT NULL, seq int NOT NULL, reading int NOT NULL, padding text);
+INSERT INTO public.coverage_fixture
+SELECT i%500, i, i*2, repeat('p',160) FROM generate_series(1,80000) i;
+VACUUM ANALYZE public.coverage_fixture;
+INSERT INTO index_steward.plan_samples(table_oid,label,statement,parameters)
+VALUES ('public.coverage_fixture'::regclass,'recent_readings',
+    'SELECT reading FROM public.coverage_fixture WHERE device=$1 ORDER BY seq DESC LIMIT 10',ARRAY['124']);
+UPDATE index_steward.policy SET auto_covering_indexes=true,daily_limit=100,
+    allowed_tables=ARRAY['"public"."coverage_fixture"'];
+SQL
+    original="SELECT reading FROM public.coverage_fixture WHERE device=124 ORDER BY seq DESC LIMIT 10"
+    expected=$(sql "$original")
+    # Collect workload from the application statement and validate both prepared plan modes.
+    same "$(sql "SELECT index_steward.candidates('SELECT reading FROM public.coverage_fixture WHERE device=\$1 ORDER BY seq DESC LIMIT 10')->0->>'order'")" seq
+    covering_load() {
+        printf "$original;\n%.0s" {1..1200} | psql -q >/dev/null
+    }
+    covering_load
+    worker --observe-only
+    covering_load
+    worker --observe-only
+    candidate="target='public.coverage_fixture'::regclass AND signature LIKE '%:include'"
+    qualification=$(sql "SELECT detail->>'qualification' FROM index_steward.jobs WHERE $candidate")
+    if [[ $qualification != write_sample_pending ]]; then
+        psql -c "SELECT query,calls,total_exec_time,shared_blks_hit FROM pg_stat_statements WHERE query LIKE 'SELECT reading FROM public.coverage_fixture%';
+                 SELECT id,state,detail FROM index_steward.jobs WHERE target='public.coverage_fixture'::regclass;"
+    fi
+    same "$qualification" write_sample_pending
+    sql "UPDATE index_steward.covering_write_samples SET sampled_at=now()-interval '20 seconds',updates=updates-4000" >/dev/null
+    covering_load
+    worker --observe-only
+    same "$(sql "SELECT detail->>'qualification' FROM index_steward.jobs WHERE $candidate")" write_budget
+    sql "UPDATE index_steward.covering_write_samples SET updates=updates+4000,sampled_at=now()-interval '20 seconds'" >/dev/null
+    covering_load
+    worker
+    same "$(sql "SELECT state||':'||(detail->>'qualification') FROM index_steward.jobs WHERE $candidate")" done:qualified
+    covering_index=$(sql "SELECT detail->>'index' FROM index_steward.jobs WHERE $candidate")
+    [[ $(sql "EXPLAIN (ANALYZE,BUFFERS) $original") == *"Index Only Scan Backward using $covering_index"* ]]
+    same "$(sql "$original")" "$expected"
+    python3 - "$root/bin/pg-index-steward" "$pglib/libpq.so.5" <<'PY'
+import runpy
+import sys
+
+steward = runpy.run_path(sys.argv[1])
+db = steward['Database'](sys.argv[2], '')
+try:
+    table = db.one("SELECT 'public.coverage_fixture'::regclass::oid AS oid")['oid']
+    assert steward['covered'](db, table, ['device', 'seq'], include=['reading'])
+    assert not steward['covered'](db, table, ['device', 'seq'], include=['padding'])
+finally:
+    db.close()
+PY
+fi
 printf 'Integration passed: %s\n' "$("$pg_config" --version)"

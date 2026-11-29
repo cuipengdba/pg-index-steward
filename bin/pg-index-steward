@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.36.0'
+VERSION = '3.37.0'
 
 
 class DatabaseError(RuntimeError):
@@ -296,6 +296,13 @@ def table_keys(db, target, parsed):
     return [x['attname'] for x in keys] if distinct >= 10 else []
 
 
+def covering_keys(db, target, parsed, keys):
+    order = parsed.get('order')
+    if not order or not keys or order in keys or parsed.get('range') or len(parsed['eq']) > 2:
+        return keys
+    return table_keys(db, target, {**parsed, 'range': order}) or keys
+
+
 def rank_portfolio(proposals):
     """Assign shared workload once per table so overlapping candidates do not dominate."""
     outstanding = list(proposals.items())
@@ -324,7 +331,7 @@ def advisory_variants(db, target, detail):
     create = f'CREATE INDEX CONCURRENTLY ON {qualified} ({keys})'
     variants = []
     # Explicit registered projections can justify a covering alternative. Only
-    # selected, short scalar columns are considered, and the variant is advisory.
+    # selected, short scalar columns are considered.
     for row in db.rows(f"""SELECT a.attname FROM pg_attribute a
           WHERE a.attrelid={int(target)} AND a.attnum>0 AND NOT a.attisdropped
             AND a.attlen BETWEEN 1 AND 8
@@ -346,13 +353,16 @@ def advisory_variants(db, target, detail):
     return create, variants
 
 
-def covered(db, table_oid, keys, method='btree'):
+def covered(db, table_oid, keys, method='btree', include=()):
     key_sql = ','.join(literal(key) for key in keys)
+    included = ','.join(literal(key) for key in include)
     return db.one(f"""SELECT EXISTS(
                 SELECT FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
                 JOIN pg_am am ON am.oid=c.relam
                 WHERE i.indrelid={table_oid} AND i.indisvalid AND i.indisready AND i.indislive
                   AND am.amname={literal(method)} AND i.indpred IS NULL AND i.indnkeyatts >= {len(keys)}
+                  AND ARRAY[{included}]::text[] <@ ARRAY(SELECT a.attname::text FROM unnest(i.indkey) k(attnum)
+                            JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum)
                   AND ARRAY(SELECT a.attname::text FROM unnest(i.indkey) WITH ORDINALITY k(attnum, pos)
                             LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum
                             JOIN pg_opclass op ON op.oid=i.indclass[k.pos::int-1] AND op.opcdefault
@@ -451,19 +461,66 @@ def measured_plans(db, table_oid, detail):
             baseline = {mode: plan(mode) for mode in modes}
             table = relation(detail['schema'], detail['table'])
             columns = ','.join(identifier(key) for key in detail['keys'])
-            created = db.one(f"SELECT indexrelid,indexname FROM {SCHEMA}.hypo_create({literal(f'CREATE INDEX ON {table} ({columns})')})")
+            ddl = f'CREATE INDEX ON {table} ({columns})' + include_clause(detail)
+            created = db.one(f"SELECT indexrelid,indexname FROM {SCHEMA}.hypo_create({literal(ddl)})")
             size = db.one(f"SELECT {SCHEMA}.hypo_size({int(created['indexrelid'])}::oid) AS bytes")['bytes']
             for mode in modes:
                 proposed = plan(mode)
+                matching_nodes = []
+                pending = [proposed]
+                while pending:
+                    node = pending.pop()
+                    if node.get('Index Name') == created['indexname']:
+                        matching_nodes.append(node['Node Type'])
+                    pending.extend(node.get('Plans', []))
                 evidence.append({'sample': sample['label'], 'mode': mode, 'estimated_bytes': size,
                     'before_cost': baseline[mode]['Total Cost'], 'after_cost': proposed['Total Cost'],
                     'before_node': baseline[mode]['Node Type'], 'after_node': proposed['Node Type'],
-                    'uses_candidate': created['indexname'] in json.dumps(proposed)})
+                    'uses_candidate': bool(matching_nodes) or created['indexname'] in json.dumps(proposed),
+                    'candidate_index_only_scan': 'Index Only Scan' in matching_nodes})
         except DatabaseError as error:
             evidence.append({'sample': sample['label'], 'error': error.sqlstate or 'unavailable'})
         finally:
             db.execute(f"ROLLBACK; DEALLOCATE ALL; SELECT {SCHEMA}.hypo_reset()")
     return evidence
+
+
+def include_clause(detail):
+    include = detail.get('include', [])
+    return f" INCLUDE ({', '.join(identifier(col) for col in include)})" if include else ''
+
+
+def covering_write_rate(db, target, detail, record=True):
+    name = relation(detail['schema'], detail['table'])
+    values = db.one(f"""SELECT s.n_tup_ins AS inserts,s.n_tup_upd AS updates,s.n_tup_del AS deletes,
+            concat_ws('|',pg_postmaster_start_time()::text,d.stats_reset::text,to_jsonb(s)->>'stats_reset') AS epoch
+        FROM pg_stat_user_tables s JOIN pg_stat_database d ON d.datname=current_database() WHERE s.relid={target}""")
+    if values is None:
+        return None
+    previous = db.one(f"""SELECT *,extract(epoch FROM clock_timestamp()-sampled_at)::float8 AS seconds
+        FROM {SCHEMA}.covering_write_samples WHERE table_oid={target}""")
+    valid = (previous and previous['relation_name'] == name and previous['epoch'] == values['epoch']
+             and 10 <= previous['seconds'] <= 3600)
+    deltas = [values[field] - previous[field] for field in ('inserts','updates','deletes')] if valid else []
+    rate = sum(deltas) / previous['seconds'] if deltas and min(deltas) >= 0 else None
+    if record and rate is None:
+        if previous and previous['relation_name'] == name and previous['epoch'] == values['epoch'] and 0 <= previous['seconds'] < 10:
+            return None
+        db.execute(f"""INSERT INTO {SCHEMA}.covering_write_samples
+            VALUES ({target},{literal(name)},{values['inserts']},{values['updates']},{values['deletes']},
+                {literal(values['epoch'])},clock_timestamp()) ON CONFLICT(table_oid) DO UPDATE SET
+                relation_name=excluded.relation_name,inserts=excluded.inserts,updates=excluded.updates,
+                deletes=excluded.deletes,epoch=excluded.epoch,sampled_at=excluded.sampled_at""")
+    return rate
+
+
+def covering_plan_qualifies(plans):
+    qualifying = {}
+    for plan in plans:
+        if (plan.get('candidate_index_only_scan')
+                and plan['after_cost'] <= plan['before_cost'] * .8):
+            qualifying.setdefault(plan['sample'], set()).add(plan['mode'])
+    return any(modes == {'force_generic_plan','force_custom_plan'} for modes in qualifying.values())
 
 
 def propose_indexes(db, qstats, deltas, policy):
@@ -482,12 +539,19 @@ def propose_indexes(db, qstats, deltas, policy):
             if row['reads'] + row['hits'] < max(1000, target['relpages'] * 2):
                 continue
             keys = table_keys(db, target, item)
-            if not keys or covered(db, target['oid'], keys):
+            if not keys:
                 continue
-            sig = hashlib.sha256(json.dumps([*pair, keys], ensure_ascii=False).encode()).hexdigest()[:24]
+            base_covered = covered(db, target['oid'], keys)
+            if base_covered and not policy['auto_covering_indexes']:
+                continue
+            ordered = covering_keys(db, target, item, keys) if policy['auto_covering_indexes'] else keys
+            sig = hashlib.sha256(json.dumps([*pair, keys, ordered] if ordered != keys else [*pair, keys],
+                                           ensure_ascii=False).encode()).hexdigest()[:24]
             detail = proposals.setdefault((target['oid'], sig), dict(schema=pair[0], table=pair[1], keys=keys,
                                          index='pgis_' + sig, score=0, samples=[], advisory=True,
                                          estimated_table_bytes=target['bytes']))
+            detail['base_covered'] = base_covered
+            detail['covering_keys'] = ordered
             detail['advisory'] = detail['advisory'] and item.get('advisory', False)
             detail['score'] += row['elapsed']
             sample = {k: row[k] for k in ('userid', 'queryid', 'toplevel', 'calls', 'elapsed', 'reads', 'hits',
@@ -495,21 +559,45 @@ def propose_indexes(db, qstats, deltas, policy):
             if sample not in detail['samples']:
                 detail['samples'].append(sample)
     for position, ((target, sig), detail) in enumerate(rank_portfolio(proposals)):
+        base_covered = detail.pop('base_covered')
+        ordered = detail.pop('covering_keys')
         profile = db.one(f"""SELECT n_tup_ins,n_tup_upd,n_tup_del,n_tup_hot_upd
                          FROM pg_stat_user_tables WHERE relid={int(target)}""")
         detail['write_profile'] = profile
-        if policy.get('use_hypopg') and position < 5 and not detail['advisory']:
+        if policy.get('use_hypopg') and position < 5 and not detail['advisory'] and not base_covered:
             detail['plan_evidence'] = hypothetical_probe(db, detail)
             samples = measured_plans(db, target, detail)
             if samples:
                 detail['plan_evidence']['registered_samples'] = samples
         if position < 10 and not detail['advisory']:
             detail['ddl_preview'], variants = advisory_variants(db, target, detail)
+            prefer_covering = False
             for variant in variants:
                 name = 'include' if 'include' in variant else 'partial'
                 option = {**detail, **variant, 'advisory': True, 'plan_evidence': None}
+                if (name == 'include' and policy['auto_covering_indexes'] and policy['use_hypopg']
+                        and allowed_by_policy({'detail': option}, policy)):
+                    option['keys'] = ordered
+                    option['ddl_preview'] = (f"CREATE INDEX CONCURRENTLY ON {relation(detail['schema'], detail['table'])} "
+                        f"({', '.join(identifier(key) for key in ordered)})" + include_clause(option))
+                    rate = covering_write_rate(db, target, option)
+                    option['write_rows_per_second'] = rate
+                    if covered(db, target, ordered, include=option['include']):
+                        option['qualification'] = 'equivalent_index'
+                    elif rate is None or rate > policy['covering_max_write_rows_per_second']:
+                        option['qualification'] = 'write_sample_pending' if rate is None else 'write_budget'
+                    else:
+                        samples = measured_plans(db, target, option)
+                        option['plan_evidence'] = {'registered_samples': samples}
+                        option['advisory'] = not covering_plan_qualifies(samples)
+                        option['qualification'] = 'plan_evidence' if option['advisory'] else 'qualified'
+                    option['index'] += '_incl'
+                    prefer_covering = not option['advisory']
                 upsert_job(db, 'create', target, sig + ':' + name, option)
-        upsert_job(db, 'create', target, sig, detail)
+            if prefer_covering:
+                detail['advisory'] = True
+        if not base_covered:
+            upsert_job(db, 'create', target, sig, detail)
 
 
 def index_inventory(db, index_oid=None, idle_days=IDLE_DAYS):
@@ -887,6 +975,8 @@ def ddl_budget(db, policy, job, stage=None):
             enabled = enabled and current['hypercore_auto'] and current['allowed_tables']
         if job['detail'].get('source') == 'hypercore_auto_rollback':
             enabled = enabled and current['hypercore_auto_rollback'] and current['allowed_tables']
+    if job['detail'].get('include'):
+        enabled = enabled and current and current['auto_covering_indexes'] and current['use_hypopg']
     if (not current or current['paused'] or seconds < MIN_DDL_WINDOW_SECONDS or
             not enabled or not allowed_by_policy(job, current) or not rollout_allows(job, current)):
         defer_job(db, job, 'window_or_policy_changed', policy)
@@ -2007,10 +2097,21 @@ def create_index(db, job, cfg, remaining, policy):
         return timescale_create(db, job, cfg, policy)
     if detail.get('partition'):
         return partition_step(db, job, cfg, remaining, policy)
+    if detail.get('include') and not policy['auto_covering_indexes']:
+        defer_job(db, job, 'covering_policy', policy)
+        return False
     tbl = eligible_table(db, detail['schema'], detail['table'])
-    if not tbl or tbl['oid'] != job['target'] or covered(db, tbl['oid'], detail['keys']):
+    if not tbl or tbl['oid'] != job['target'] or covered(db, tbl['oid'], detail['keys'], include=detail.get('include', [])):
         update_job(db, job, 'cancelled', 'Table changed or an index now covers the candidate')
         return False
+    if detail.get('include'):
+        rate = covering_write_rate(db, tbl['oid'], detail)
+        if rate is None or rate > policy['covering_max_write_rows_per_second']:
+            defer_job(db, job, 'covering_write_budget', policy)
+            return False
+        if not covering_plan_qualifies(measured_plans(db, tbl['oid'], detail)):
+            defer_job(db, job, 'covering_plan_evidence', policy)
+            return False
     if tbl['bytes'] < MIN_TABLE_BYTES or tbl['reltuples'] < MIN_ROWS or tbl['bytes'] > policy['max_table_bytes']:
         defer_job(db, job, 'table_size_policy', policy)
         return False
@@ -2030,7 +2131,7 @@ def create_index(db, job, cfg, remaining, policy):
         return False
     qualified = relation(detail['schema'], detail['table'])
     columns = ', '.join(identifier(x) for x in detail['keys'])
-    ddl = f"CREATE INDEX CONCURRENTLY {identifier(detail['index'])} ON {qualified} USING btree ({columns})"
+    ddl = f"CREATE INDEX CONCURRENTLY {identifier(detail['index'])} ON {qualified} USING btree ({columns})" + include_clause(detail)
     budget = ddl_budget(db, policy, job)
     if not budget:
         return False
