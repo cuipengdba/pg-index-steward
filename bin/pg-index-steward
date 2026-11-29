@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.33.0'
+VERSION = '3.34.0'
 
 
 class DatabaseError(RuntimeError):
@@ -2471,6 +2471,8 @@ def main():
     output.add_argument('--alerts', action='store_true')
     output.add_argument('--queue', action='store_true')
     output.add_argument('--progress', type=int, metavar='JOB_ID', help='Show hypertable index build progress')
+    output.add_argument('--timescale-preflight', nargs='?', const='', metavar='TARGET_VERSION',
+                        help='Check the installed TimescaleDB pair and an optional upgrade target')
     output.add_argument('--report', action='store_true')
     parser.add_argument('--days', type=int, default=30, help='Lookback for the maintenance report (1–365)')
     parser.add_argument('--after-id', type=int, default=0, help='Start the queue page after this job ID')
@@ -2482,7 +2484,10 @@ def main():
         parser.error('--days must be between 1 and 365')
     if args.progress is not None and not 1 <= args.progress < 2**63:
         parser.error('Invalid job ID')
-    if args.status or args.metrics or args.alerts or args.queue or args.report or args.progress is not None:
+    if args.timescale_preflight and not re.fullmatch(r'\d+\.\d+\.\d+', args.timescale_preflight):
+        parser.error('Invalid TimescaleDB target version')
+    if (args.status or args.metrics or args.alerts or args.queue or args.report
+            or args.progress is not None or args.timescale_preflight is not None):
         if args.service and args.conninfo:
             parser.error('--service and --conninfo are mutually exclusive')
         aggregate = []
@@ -2502,6 +2507,10 @@ def main():
                 elif args.progress is not None:
                     key = 'progress'
                     rows = db.rows(f'SELECT * FROM {SCHEMA}.timescale_job_progress({args.progress})')
+                elif args.timescale_preflight is not None:
+                    key = 'timescale_preflight'
+                    target = literal(args.timescale_preflight or None)
+                    rows = db.rows(f'SELECT * FROM {SCHEMA}.timescale_upgrade_preflight({target})')
                 elif args.report:
                     key = 'report'
                     rows = db.one(f"""SELECT {SCHEMA}.maintenance_report({args.days}) ||
@@ -2520,7 +2529,7 @@ def main():
             print(json.dumps(aggregate, indent=2, ensure_ascii=False))
         return 0
     if args.service:
-        parser.error('--service requires --status, --metrics, --alerts, --queue, --progress, or --report')
+        parser.error('--service requires a read-only output option')
     if not args.once and args.interval < 60:
         parser.error('--interval must be at least 60 seconds')
     while True:

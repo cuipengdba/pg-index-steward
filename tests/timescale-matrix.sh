@@ -54,6 +54,13 @@ else
     same "$(sql -c "SELECT support||':'||execution_enabled FROM index_steward.timescale_pair_status()")" production:true
 fi
 query="SELECT * FROM public.matrix_events WHERE device=42 AND ts>='2026-01-01' AND ts<'2026-01-02' ORDER BY ts"
+if [[ $(sql -c "SELECT to_regprocedure('index_steward.timescale_upgrade_preflight(text)') IS NOT NULL") == t ]]; then
+    expected=validated_target
+    if [[ $experimental == ON ]]; then expected=target_experimental; fi
+    same "$(sql -c 'SELECT assessment FROM index_steward.timescale_upgrade_preflight()')" "$expected"
+    same "$(sql -c "SELECT assessment FROM index_steward.timescale_upgrade_preflight('999.0.0')")" no_installed_upgrade_path
+    worker --timescale-preflight | grep -q "$expected"
+fi
 before=$(sql -c "$query")
 sql <<'SQL'
 SELECT index_steward.queue_timescale_index('public.matrix_events',ARRAY['device','ts']::name[]);
