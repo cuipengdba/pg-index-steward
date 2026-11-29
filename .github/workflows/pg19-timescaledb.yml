@@ -4,25 +4,53 @@ on:
   schedule:
     - cron: '23 4 * * 1,4'
   workflow_dispatch:
+    inputs:
+      recheck:
+        description: Run the dual-architecture checks again
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: pg19-timescaledb-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   upstream:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.probe.outputs.version }}
-      supported: ${{ steps.probe.outputs.supported }}
+      status: ${{ steps.probe.outputs.status }}
+      previous: ${{ steps.previous.outputs.cache-hit }}
+      evidence-key: ${{ steps.probe.outputs.evidence_key }}
     steps:
       - uses: actions/checkout@v4
       - name: Check latest TimescaleDB stable build requirements
         id: probe
-        run: bash scripts/check-timescale-pg19.sh
+        run: |
+          PGIS_PG19_REPORT="$RUNNER_TEMP/upstream.json" bash scripts/check-timescale-pg19.sh
+          echo "evidence_key=pg19-${GITHUB_SHA}-$(sha256sum "$RUNNER_TEMP/upstream.json" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/upstream.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/restore@v4
+        if: steps.probe.outputs.status == 'candidate' && inputs.recheck != true
+        id: previous
+        with:
+          path: ${{ runner.temp }}/pg19-qualified
+          key: ${{ steps.probe.outputs.evidence_key }}
+      - name: Link prior dual-architecture results
+        if: steps.previous.outputs.cache-hit == 'true'
+        run: cat "$RUNNER_TEMP/pg19-qualified" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg19-upstream-evidence
+          path: ${{ runner.temp }}/upstream.json
+          if-no-files-found: error
 
   qualify:
     needs: upstream
-    if: needs.upstream.outputs.supported == 'true'
+    if: needs.upstream.outputs.status == 'candidate' && needs.upstream.outputs.previous != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -43,3 +71,19 @@ jobs:
         run: |
           bash tests/timescale-matrix.sh /tmp/pgis-pg19/bin/pg_config "$TS_VERSION" OFF
           bash tests/timescale-large.sh /tmp/pgis-pg19/bin/pg_config
+
+  record:
+    needs: [upstream, qualify]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Record the successful dual-architecture workflow
+        env:
+          TS_VERSION: ${{ needs.upstream.outputs.version }}
+        run: |
+          printf 'PG19 / TimescaleDB %s passed on x86_64 and ARM64. %s/%s/actions/runs/%s\n' \
+            "$TS_VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/pg19-qualified"
+          cat "$RUNNER_TEMP/pg19-qualified" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/pg19-qualified
+          key: ${{ needs.upstream.outputs.evidence-key }}
