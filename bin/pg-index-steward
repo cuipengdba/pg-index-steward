@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.31.0'
+VERSION = '3.32.0'
 
 
 class DatabaseError(RuntimeError):
@@ -831,7 +831,7 @@ def diagnose_timescale_stalls(db, cfg, policy):
         event(db, 'stall_recheck_ready' if requeue else 'stall_diagnosed', job, job['reason'])
 
 
-def reserve_next_window(db, job, cfg):
+def reserve_next_window(db, job, cfg, stage=None, seconds=None):
     start = cfg['maintenance_window'].split('-')[0]
     retry = db.execute(f"""WITH timing AS (
         SELECT current_date + {literal(start)}::time AS boundary, localtimestamp AS local_now
@@ -839,6 +839,8 @@ def reserve_next_window(db, job, cfg):
         UPDATE {SCHEMA}.jobs SET state='queued',reason='window_capacity',message='Waiting for enough time in the next window',
         reserved_at=coalesce(reserved_at,clock_timestamp()),
         reserved_window={literal(cfg['maintenance_window'])},
+        reserved_stage={literal(stage)},reserved_seconds={seconds if seconds is not None else 'NULL'},
+        execution_pid=NULL,execution_backend_start=NULL,
         next_attempt_at=(SELECT (boundary + CASE WHEN boundary<=local_now THEN interval '1 day'
                              ELSE interval '0' END) AT TIME ZONE current_setting('TimeZone') FROM timing)
         WHERE id={job['id']} RETURNING next_attempt_at::text
@@ -855,13 +857,13 @@ def retryable(error):
     return error.sqlstate in ('55P03', '57014', '40P01', '40001', '53100')
 
 
-def ddl_budget(db, policy, job):
+def ddl_budget(db, policy, job, stage=None):
     cfg = settings(db)
     current = db.one(f"SELECT * FROM {SCHEMA}.policy WHERE singleton")
     seconds = seconds_remaining(cfg['maintenance_window'], cfg['local_time'])
     required = min(job['required_seconds'], current['ddl_timeout_seconds'] + 5) if current else MIN_DDL_WINDOW_SECONDS
     if 0 < seconds < required:
-        reserve_next_window(db, job, cfg)
+        reserve_next_window(db, job, cfg, stage, required if stage else None)
         return 0
     managed = job['detail'].get('managed')
     drop_enabled = (job['detail'].get('rollback') or
@@ -1327,7 +1329,7 @@ def timescale_index_matches(db, job, index):
                     ORDER BY k.pos)=ARRAY[{keys}]::text[]) AS matches""")['matches']
 
 
-def timescale_reconcile(db, job, index, policy):
+def timescale_reconcile(db, job, index, policy, cfg):
     detail = job['detail']
     marker = detail.get('interrupted_root')
     if (detail.get('build_intent') != detail['index'] or not timescale_index_matches(db, job, index)
@@ -1347,7 +1349,16 @@ def timescale_reconcile(db, job, index, policy):
     definition_mode = timescale_mode(db) == 'definition'
     cleanup_timeouts = int(detail.get('cleanup_timeouts', 0))
     cleanup_seconds = min(policy['ddl_timeout_seconds'], 15 * (2 ** min(cleanup_timeouts, 10)))
-    budget = ddl_budget(db, policy, {**job, 'required_seconds': max(job['required_seconds'], cleanup_seconds + 5)})
+    cleanup_required = max(MIN_DDL_WINDOW_SECONDS, cleanup_seconds + 5)
+    db.execute(f"""UPDATE {SCHEMA}.jobs SET detail=detail||jsonb_build_object(
+        'cleanup_estimate_seconds',{cleanup_required}) WHERE id={job['id']}""")
+    if cleanup_required > window_capacity(cfg['maintenance_window']):
+        db.execute(f"""UPDATE {SCHEMA}.jobs SET reserved_at=coalesce(reserved_at,clock_timestamp()),
+            reserved_window={literal(cfg['maintenance_window'])},reserved_stage='cleanup',
+            reserved_seconds={cleanup_required} WHERE id={job['id']}""")
+        defer_job(db, job, 'timescale_cleanup_window_capacity', policy)
+        return False
+    budget = ddl_budget(db, policy, {**job, 'required_seconds': cleanup_required}, stage='cleanup')
     if not budget:
         return False
     cleanup_budget = min(budget, cleanup_seconds)
@@ -1381,6 +1392,8 @@ def timescale_reconcile(db, job, index, policy):
         db.execute(f"DROP INDEX {relation(detail['schema'], detail['index'])}")
         db.execute(f"UPDATE {SCHEMA}.jobs SET state='queued',reason='timescale_rebuild',"
                    f"detail=detail-ARRAY['interrupted_root','cleanup_timeouts'],"
+                   f"reserved_at=coalesce(reserved_at,clock_timestamp()),reserved_stage='build',reserved_seconds=NULL,"
+                   f"execution_pid=NULL,execution_backend_start=NULL,"
                    f"next_attempt_at='-infinity',updated_at=clock_timestamp() WHERE id={job['id']}")
         db.execute('COMMIT')
         event(db, 'cleanup_completed', job, 'timescale_rebuild')
@@ -1423,7 +1436,7 @@ def timescale_build_budget(db, job, target, cfg, policy):
     if need > capacity:
         defer_job(db, job, 'timescale_budget_policy', policy)
         return 0
-    return ddl_budget(db, policy, {**job, 'required_seconds': need})
+    return ddl_budget(db, policy, {**job, 'required_seconds': need}, stage='build')
 
 
 def timescale_create(db, job, cfg, policy):
@@ -1457,9 +1470,7 @@ def timescale_create(db, job, cfg, policy):
         if not existing['valid'] and shutil.disk_usage(cfg['data_directory']).free < max(policy['min_free_bytes'], 2 * target['bytes']):
             defer_job(db, job, 'disk_headroom', policy)
             return False
-        if not existing['valid'] and job['budget_timeouts'] and not timescale_build_budget(db, job, target, cfg, policy):
-            return False
-        return timescale_reconcile(db, job, existing, policy)
+        return timescale_reconcile(db, job, existing, policy, cfg)
     method = detail['method']
     if method not in ('btree', 'brin'):
         update_job(db, job, 'failed', 'Unsupported hypertable index method', 'timescale_method')
@@ -1514,7 +1525,7 @@ def timescale_create(db, job, cfg, policy):
                 if budget + 5 >= capacity:
                     defer_job(db, job, 'timescale_budget_policy', policy, attempted=True)
                     return True
-                reserve_next_window(db, job, cfg)
+                reserve_next_window(db, job, cfg, 'build', min(capacity, budget * 2 + 5))
                 return True
             defer_job(db, job, error.sqlstate, policy, attempted=True)
         else:
@@ -2327,7 +2338,8 @@ def run_cycle(db, cfg, allow_ddl):
         recheck_blockers(db, cfg, policy)
         jobs = db.rows(f"""SELECT * FROM {SCHEMA}.jobs WHERE state='queued'
                        AND (next_attempt_at<=clock_timestamp() OR
-                            (reason='window_capacity' AND reserved_window IS DISTINCT FROM {literal(cfg['maintenance_window'])}))
+                            (reason IN ('window_capacity','timescale_cleanup_window_capacity')
+                             AND reserved_window IS DISTINCT FROM {literal(cfg['maintenance_window'])}))
                        AND NOT COALESCE((detail->>'advisory')::boolean,false)
                        AND (action<>'create' OR COALESCE((detail->>'partition')::boolean,false)
                            OR COALESCE((detail->>'timescale')::boolean,false)
@@ -2339,6 +2351,8 @@ def run_cycle(db, cfg, allow_ddl):
                            OR CASE WHEN COALESCE((detail->>'managed')::boolean,false)
                                    THEN {literal(cfg['auto_drop_managed'])} ELSE {literal(cfg['auto_drop_existing'])} END)
                        ORDER BY COALESCE((detail->>'rollback')::boolean,false) DESC,
+                                (reserved_stage IS NOT NULL AND {remaining}>=coalesce(reserved_seconds,required_seconds)
+                                 AND {policy['daily_limit'] - used['jobs']}<=1) DESC,
                                 reserved_at NULLS LAST,
                                 (created_at<clock_timestamp()-interval '2 days') DESC,
                                 CASE WHEN created_at<clock_timestamp()-interval '2 days' THEN created_at END,

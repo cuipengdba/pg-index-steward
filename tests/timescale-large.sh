@@ -80,6 +80,10 @@ if [[ $size != full ]]; then sql -c "UPDATE index_steward.jobs SET required_seco
 small=$(sql -c "SELECT index_steward.queue_timescale_index('public.small_events',ARRAY['device']::name[])")
 worker
 same "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$job")" queued:window_capacity
+has_stage=$(sql -c "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='index_steward.jobs'::regclass AND attname='reserved_stage')")
+if [[ $has_stage == t ]]; then
+    same "$(sql -c "SELECT reserved_stage||':'||(reserved_seconds>=180) FROM index_steward.jobs WHERE id=$job")" build:true
+fi
 same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$small")" done
 window "$long"
 small=$(sql -c "SELECT index_steward.queue_timescale_index('public.small_events',ARRAY['reading']::name[])")
@@ -126,6 +130,16 @@ interrupt_at() {
     wait "$lock_pid"
     if [[ $restart == restart ]]; then
         "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
+    fi
+    if [[ $has_stage == t && $size == smoke && $position == 63 ]]; then
+        sql -c "UPDATE index_steward.jobs SET required_seconds=180 WHERE id=$interrupted"
+        short="$(date -u -d '1 hour ago' +%H:%M)-$(date -u -d '2 minutes' +%H:%M)"
+        window "$short"
+        worker
+        same "$(sql -c "SELECT state||':'||reason||':'||reserved_stage FROM index_steward.jobs WHERE id=$interrupted")" queued:timescale_rebuild:build
+        worker
+        same "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$interrupted")" queued:window_capacity
+        window "$long"
     fi
     if [[ $size == smoke && $position == 0 && ${PGIS_TEST_INTERRUPTION_PHASES:-first} == all ]]; then
         sql <<'SQL'
