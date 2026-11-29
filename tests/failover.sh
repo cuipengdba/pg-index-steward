@@ -13,7 +13,7 @@ primary="$tmp/primary"
 standby="$tmp/standby"
 cleanup() {
     rc=$?
-    if ((rc)); then tail -30 "$tmp/primary.log" "$tmp/standby.log" >&2 || true; fi
+    if ((rc)); then tail -n 30 "$tmp/primary.log" "$tmp/standby.log" >&2 || true; fi
     "$bin/pg_ctl" -D "$standby" -m fast stop >/dev/null 2>&1 || true
     "$bin/pg_ctl" -D "$primary" -m fast stop >/dev/null 2>&1 || true
     rm -rf -- "$tmp"
@@ -138,10 +138,25 @@ fi
 if [[ $mode == scale ]]; then
     export PGHOST="$old_socket"
     sql -c "UPDATE index_steward.policy SET retry_limit=1"
+    streaming="SELECT EXISTS(SELECT FROM pg_stat_replication
+        WHERE application_name='steward_reader' AND state='streaming' AND replay_lsn IS NOT NULL)"
+    for _ in {1..300}; do
+        [[ $(sql -c "$streaming") == t ]] && break
+        sleep .1
+    done
+    check "$(sql -c "$streaming")" t
     PGHOST="$tmp/standby-sock" sql -c "SELECT pg_wal_replay_pause()" >/dev/null
+    replay_paused="SELECT pg_get_wal_replay_pause_state()='paused'"
+    for _ in {1..300}; do
+        [[ $(PGHOST="$tmp/standby-sock" sql -c "$replay_paused") == t ]] && break
+        sleep .1
+    done
+    check "$(PGHOST="$tmp/standby-sock" sql -c "$replay_paused")" t
     job=$(sql -c "SELECT index_steward.queue_timescale_index('public.events',ARRAY['device','ts']::name[])")
     sql -c "SELECT count(pg_logical_emit_message(false,'steward-scale',repeat('w',1048576))) FROM generate_series(1,72);
             SELECT drop_chunks('public.events',older_than=>'2025-01-02 UTC'::timestamptz)"
+    check "$(sql -c "SELECT EXISTS(SELECT FROM pg_stat_replication WHERE application_name='steward_reader'
+        AND pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)>67108864)")" t
     cat >"$tmp/events.sql" <<'EOF'
 SELECT count(*) FROM public.events WHERE ts >= '2025-01-03 UTC' AND ts < '2025-01-04 UTC' AND device=12;
 INSERT INTO public.events VALUES ('2025-05-10 UTC',-1,'new'), ('2025-01-03 UTC',-1,'late');
