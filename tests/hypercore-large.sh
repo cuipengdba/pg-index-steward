@@ -10,9 +10,11 @@ rows=${PGIS_HYPERCORE_ROWS:-100000000}
 chunks=${PGIS_HYPERCORE_CHUNKS:-64}
 column_chunks=${PGIS_HYPERCORE_COLUMN_CHUNKS:-48}
 distribution=${PGIS_HYPERCORE_DISTRIBUTION:-skewed}
+optimization=${PGIS_HYPERCORE_OPTIMIZATION:-combined}
 [[ $rows =~ ^[1-9][0-9]{0,8}$ && $chunks =~ ^[1-9][0-9]{0,2}$ && $column_chunks =~ ^[1-9][0-9]{0,2}$ ]]
 (( rows >= chunks && chunks > column_chunks ))
 [[ $distribution == skewed || $distribution == uniform ]]
+case "$optimization" in combined|bloom|minmax|layout) ;; *) exit 2 ;; esac
 [[ $(id -u) != 0 ]]
 [[ ! -e $report ]]
 [[ $reserve =~ ^[1-9][0-9]{0,15}$ ]]
@@ -104,9 +106,19 @@ measure() {
     printf 'Measured %s\n' "$stage"
 }
 measure before
-sql -c "SELECT index_steward.queue_hypercore_sparse('public.scale_events','payload','reading')"
+case "$optimization" in
+    combined) bloom="'payload'"; minmax="'reading'" ;;
+    bloom) bloom="'payload'"; minmax=NULL ;;
+    minmax) bloom=NULL; minmax="'reading'" ;;
+    layout) job=$(sql -c "SELECT index_steward.queue_hypercore_layout('public.scale_events','device','ts')") ;;
+esac
+if [[ $optimization != layout ]]; then
+    sql -c "SELECT index_steward.queue_hypercore_sparse('public.scale_events',$bloom,$minmax)"
+fi
 worker
-job=$(sql -c "SELECT index_steward.queue_hypercore_rebuild('public.scale_events')")
+if [[ $optimization != layout ]]; then
+    job=$(sql -c "SELECT index_steward.queue_hypercore_rebuild('public.scale_events')")
+fi
 [[ $job =~ ^[1-9][0-9]*$ ]]
 for ((i=0; i<=column_chunks; i++)); do
     check_disk
@@ -114,13 +126,24 @@ for ((i=0; i<=column_chunks; i++)); do
     [[ $(sql -c "SELECT state FROM index_steward.jobs WHERE id=$job") == done ]] && break
 done
 [[ $(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$job") == "done:$column_chunks" ]]
+case "$optimization" in
+    combined|bloom)
+        [[ $(sql -c "SELECT count(*) FROM timescaledb_information.chunk_columnstore_settings
+            WHERE hypertable='public.scale_events'::regclass AND index::text LIKE '%bloom%payload%'") == "$column_chunks" ]] ;;
+    minmax)
+        [[ $(sql -c "SELECT count(*) FROM timescaledb_information.chunk_columnstore_settings
+            WHERE hypertable='public.scale_events'::regclass AND index::text LIKE '%minmax%reading%'") == "$column_chunks" ]] ;;
+    layout)
+        [[ $(sql -c "SELECT count(*) FROM timescaledb_information.chunk_columnstore_settings
+            WHERE hypertable='public.scale_events'::regclass AND segmentby='device' AND orderby='ts'") == "$column_chunks" ]] ;;
+esac
 measure after
-python3 - "$fixture" "$report" "$rows" "$chunks" "$column_chunks" "$distribution" <<'PY'
+python3 - "$fixture" "$report" "$rows" "$chunks" "$column_chunks" "$distribution" "$optimization" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-directory, output, rows, chunks, column_chunks, distribution = sys.argv[1:]
+directory, output, rows, chunks, column_chunks, distribution, optimization = sys.argv[1:]
 directory = Path(directory)
 runs = {f'{stage}_{cache}': json.loads((directory / f'{stage}-{cache}.json').read_text())
         for stage in ('before', 'after') for cache in ('cold', 'warm')}
@@ -129,6 +152,7 @@ for name, original in runs['before_warm']['samples'].items():
     optimized = runs['after_warm']['samples'][name]
     print(f'{name} P95 {original["p95_ms"]:.3f} -> {optimized["p95_ms"]:.3f} ms')
 report = dict(rows=int(rows), chunks=int(chunks), columnstore_chunks=int(column_chunks), distribution=distribution,
+              optimization=optimization,
               before_bytes=int((directory / 'before.bytes').read_text()),
               after_bytes=int((directory / 'after.bytes').read_text()), runs=runs)
 Path(output).write_text(json.dumps(report, indent=2), encoding='utf-8')
