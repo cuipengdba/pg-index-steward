@@ -16,6 +16,8 @@
 
 PG16.16 的百万行均匀分布样本中，热缓存等值 P95 从 162.285 ms 降至 121.532 ms，范围 P95 从 110.976 ms 增至 147.704 ms。分组和最近值查询也分别增加约 4% 和 25%。十次重启采样中，等值和范围执行 P95 分别从 275.722 ms 降至 215.519 ms、从 501.063 ms 降至 108.492 ms。不同查询、数据分布和缓存状态的收益幅度各异。
 
+PG18.7 和 TimescaleDB 2.32.1 的 16 万行样本中，Bloom 等值查询的执行 P95 从 9.787 ms 降至 1.413 ms，`minmax` 范围查询从 0.917 ms 降至 0.165 ms。两条查询各在改动前后采样 100 次。按设备组重新分段后，包含 `first`、`last` 和 `count` 的原查询结果一致，单次计划共享块从 759 降至 19，执行耗时从 16.671 ms 降至 13.716 ms。批次元数据聚合是否生效取决于具体查询和执行计划。
+
 运行 `PGIS_HYPERCORE_ROWS=10000000 PGIS_HYPERCORE_REPORT=/tmp/hypercore.json bash tests/hypercore.sh /path/to/isolated/pg_config` 可复测。将行数设为 `1000000` 可复测百万行样本。`PGIS_HYPERCORE_DISTRIBUTION=uniform` 切换成均匀分布，`PGIS_HYPERCORE_COLD_RESTARTS=10` 重复测量重启后执行时间并计算 P95。报告含四种原 SQL 的结果摘要、冷启动与并发计划、读块、延迟原始数据和空间变化。双架构 GitHub CI 保存百万行 JSON。
 
 ## 大超表

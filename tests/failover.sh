@@ -40,6 +40,14 @@ timescaledb.telemetry_level = 'off'
 timezone = 'UTC'
 pg_index_steward.maintenance_window = '$(date -u -d "1 hour ago" +%H:%M)-$(date -u -d "1 hour" +%H:%M)'
 EOF
+if [[ $size == resource ]]; then
+    cat >> "$primary/postgresql.conf" <<EOF
+max_wal_size = '8GB'
+wal_compression = on
+autovacuum = off
+pg_index_steward.maintenance_window = '$(date -u -d '1 hour ago' +%H:%M)-$(date -u -d '2 hours ago' +%H:%M)'
+EOF
+fi
 "$bin/pg_ctl" -D "$primary" -l "$tmp/primary.log" -w start >/dev/null
 sql() { "$bin/psql" -X -v ON_ERROR_STOP=1 -Atq "$@"; }
 cycle() { python3 "$root/bin/pg-index-steward" --libpq "$lib/libpq.so.5" --once "$@"; }
@@ -89,6 +97,7 @@ SQL
         ((bytes >= 50 * 1024 * 1024 * 1024))
         check "$(sql -c "SELECT count(*) FROM show_chunks('public.events')")" 512
         sql -c "UPDATE index_steward.policy SET timescale_build_mib_per_second=128,ddl_timeout_seconds=7200"
+        sql -c 'CHECKPOINT'
     fi
 fi
 if [[ $mode == hypercore ]]; then
@@ -119,7 +128,9 @@ fi
 cat >> "$standby/postgresql.conf" <<EOF
 unix_socket_directories = '$tmp/standby-sock'
 EOF
-"$bin/pg_ctl" -D "$standby" -l "$tmp/standby.log" -w start >/dev/null
+standby_wait=60
+if [[ $size == resource ]]; then standby_wait=1800; fi
+"$bin/pg_ctl" -D "$standby" -l "$tmp/standby.log" -t "$standby_wait" -w start >/dev/null
 old_socket=$PGHOST
 export PGHOST="$tmp/standby-sock"
 check "$(sql -c 'SELECT pg_is_in_recovery()')" t
