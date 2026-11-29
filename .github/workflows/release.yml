@@ -120,6 +120,7 @@ jobs:
             if [[ $FIXTURE_PG == 18.* ]]; then
               PGIS_TEST_INTERRUPTION_PHASES=all bash tests/timescale-large.sh "$pgconfig"
               bash tests/failover.sh "$pgconfig" scale
+              PGIS_TEST_CLUSTER_TIMESCALE=1 bash tests/cluster.sh "$pgconfig"
               PGIS_HYPERCORE_ROWS=1000000 PGIS_HYPERCORE_REPORT="$RUNNER_TEMP/hypercore.json" bash tests/hypercore.sh "$pgconfig"
             fi
           fi

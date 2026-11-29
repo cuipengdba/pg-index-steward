@@ -23,6 +23,9 @@ timezone='UTC'
 shared_preload_libraries='pg_stat_statements,pg_index_steward'
 pg_index_steward.maintenance_window='$(date -u -d '1 hour ago' +%H:%M)-$(date -u -d '1 hour' +%H:%M)'
 EOF
+if [[ ${PGIS_TEST_CLUSTER_TIMESCALE:-0} == 1 ]]; then
+    printf "shared_preload_libraries='timescaledb,pg_stat_statements,pg_index_steward'\ntimescaledb.telemetry_level='off'\n" >>"$tmp/data/postgresql.conf"
+fi
 "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -w start >/dev/null
 sql() { "$bin/psql" -X -v ON_ERROR_STOP=1 -Atq "$@"; }
 same() { [[ $1 == "$2" ]] || { printf 'expected %s, got %s\n' "$2" "$1" >&2; exit 1; }; }
@@ -81,3 +84,25 @@ for db in first second third; do
     same "$(PGDATABASE=$db sql -c "SELECT count(*) FROM index_steward.jobs WHERE state='done' AND attempts=1")" 2
 done
 printf 'Three-database rotation, aggregate DDL limit and resource recovery passed\n'
+if [[ ${PGIS_TEST_CLUSTER_TIMESCALE:-0} == 1 ]]; then
+    PGDATABASE=third sql <<'SQL'
+CREATE EXTENSION timescaledb;
+CREATE TABLE public.measurement_ts(ts timestamptz NOT NULL, device int NOT NULL);
+SELECT create_hypertable('public.measurement_ts','ts',chunk_time_interval=>interval '1 day');
+INSERT INTO public.measurement_ts SELECT '2025-01-01 UTC'::timestamptz + i * interval '1 day',i FROM generate_series(1,16) i;
+SELECT index_steward.queue_timescale_index('public.measurement_ts',ARRAY['device']::name[]);
+UPDATE index_steward.jobs SET reserved_stage='build',reserved_at=now(),reserved_seconds=30
+WHERE detail @> '{"timescale":true}' AND state='queued';
+SQL
+    PGDATABASE=first sql <<'SQL'
+INSERT INTO index_steward.jobs(action,target,signature,detail)
+VALUES ('create','public.measurement'::regclass,'contending',
+ '{"schema":"public","table":"measurement","keys":["seq","device"],"samples":[],"index":"pgis_cluster_competing"}');
+SQL
+    worker "${services[@]}" "${limits[@]}" --cluster-daily-limit 8
+    same "$(PGDATABASE=third sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE detail @> '{\"timescale\":true}' AND action='create'")" done:16
+    same "$(pending first)" 1
+    worker "${services[@]}" "${limits[@]}" --cluster-daily-limit 8
+    same "$(pending first)" 0
+    printf 'A fitting hypertable reservation used the shared DDL slot before ordinary work\n'
+fi

@@ -32,7 +32,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.43.0'
+VERSION = '3.44.0'
 
 
 class DatabaseError(RuntimeError):
@@ -1661,6 +1661,38 @@ def timescale_build_budget(db, job, target, cfg, policy):
     return ddl_budget(db, policy, {**job, 'required_seconds': need}, stage='build')
 
 
+def fitting_reservation(db, cfg):
+    remaining = seconds_remaining(cfg['maintenance_window'], cfg['local_time'])
+    if cfg['recovery'] or cfg['read_only'] or remaining < MIN_DDL_WINDOW_SECONDS or not cfg['auto_create']:
+        return None
+    if db.one("SELECT extversion FROM pg_extension WHERE extname='pg_index_steward'") != {'extversion': VERSION}:
+        return None
+    policy = db.one(f"SELECT * FROM {SCHEMA}.policy WHERE singleton")
+    if not policy or policy['paused'] or not policy['timescale_create'] or not timescale_supported(db):
+        return None
+    used = db.one(f"SELECT count(*) AS n FROM {SCHEMA}.attempts WHERE started_at>=date_trunc('day',clock_timestamp())")['n']
+    if used >= policy['daily_limit']:
+        return None
+    for job in db.rows(f"""SELECT *,extract(epoch FROM reserved_at)::float8 AS priority
+        FROM {SCHEMA}.jobs WHERE state='queued' AND action='create' AND reserved_stage IS NOT NULL
+        AND reserved_at IS NOT NULL AND detail @> '{{"timescale":true}}' AND NOT detail @> '{{"advisory":true}}'
+        AND coalesce(reserved_seconds,required_seconds)<={min(remaining, policy['ddl_timeout_seconds'] + 5)}
+        AND (next_attempt_at<=clock_timestamp() OR (reason IN ('window_capacity','timescale_cleanup_window_capacity')
+             AND reserved_window IS DISTINCT FROM {literal(cfg['maintenance_window'])}))
+        ORDER BY reserved_at,id LIMIT 20"""):
+        if (job['detail'].get('source') == 'workload' and policy['timescale_discovery'] != 'execute'):
+            continue
+        if not allowed_by_policy(job, policy) or not rollout_allows(job, policy):
+            continue
+        guards = protect(db, job)
+        if not guards['no_long_xact'] or not guards['replication_healthy']:
+            continue
+        target = timescale_inventory(db, job)
+        if target and timescale_resources(db, cfg, policy, target)[0] is None:
+            return job['priority']
+    return None
+
+
 def timescale_create(db, job, cfg, policy):
     detail = job['detail']
     if not policy['timescale_create']:
@@ -2682,6 +2714,18 @@ def run_cluster(args):
             if last in services:
                 start = services.index(last) + 1
                 services = services[start:] + services[:start]
+            if budget:
+                priorities = {}
+                for service in services:
+                    db, _ = connections[service]
+                    try:
+                        priority = fitting_reservation(db, settings(db))
+                    except (DatabaseError, OSError):
+                        # A database with an unavailable catalog cannot reserve the instance quota.
+                        continue
+                    if priority is not None:
+                        priorities[service] = priority
+                services.sort(key=lambda service: priorities.get(service, math.inf))
             for service in services:
                 db, _ = connections[service]
                 db.cluster_budget, db.cluster_service = budget, service
