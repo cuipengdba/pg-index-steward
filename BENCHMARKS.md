@@ -7,8 +7,10 @@
 | PG19 与 TimescaleDB | 2026 年 11 月 29 日探测的最新正式版为 2.32.1。默认构建未包含 PG19，Steward 的 PG19 组合按实验级别处理。 |
 | 同一任务跨资源故障恢复 | PG18.7 和 TimescaleDB 2.32.1 的 16 块用例通过。磁盘、根表锁与复制回放保护依次触发。执行后端在提交 4 块索引后终止，隔离旧主并提升备库后，原任务自动清理和重建，根索引有效，覆盖 16/16，原查询结果和已有索引通过检查。 |
 | 100、250 和 500 GiB 超表 | 容量检查已通过负向用例。完整数据规模等待可用的独立测试卷。 |
-| Hypercore 亿行负载 | 限流隔离测试进行中。热缓存对照记录原始样本与 P95，重启采样观察 PostgreSQL 共享缓冲区。 |
+| Hypercore 亿行负载 | 1 亿行已装载并通过行数校验，覆盖 48 个列存块和 16 个行存块。主机负载升高后暂停基准服务，数据保留在隔离实例，完整性能对照待完成。 |
 | 72 小时混合故障 | 持续运行中。首轮锁与磁盘、构建中断、回放与切主、组合故障链通过。 |
+
+v3.46.0 至 v3.50.0 的候选代码已通过发布前 CI。矩阵包含原生 PG14–19、已登记的 TimescaleDB 版本对、内置 HypoPG、x86_64 和 ARM64 签名打包与断网安装。v3.50.0 在两种架构上均验证了从已发布的 v3.40.0 签名包升级。当前已发布版本与安装包见 [GitHub Releases](https://github.com/cuipengdba/pg-index-steward/releases)。
 
 大规模模式在初始化数据库前检查独立挂载卷。100、250、500 GiB 模式分别需要至少 450、1,100、2,200 GiB 空闲空间，容纳主备两份数据、WAL 和执行器的建索引余量。以下示例使用专用测试卷，磁盘故障阶段会临时占用大部分空闲空间。
 
@@ -19,6 +21,19 @@ bash tests/failover.sh /path/to/isolated/pg_config scale resource500
 ```
 
 持续测试可使用 `PGIS_SOAK_SECONDS=259200 PGIS_SOAK_RESOURCE_CHAIN=1` 运行 `tests/timescale-soak.sh`。脚本输出逐轮验收日志和组合故障的 JSON，达到指定时长后生成 `completed`。
+
+### 独立列存优化对照
+
+PG18.7 与 TimescaleDB 2.32.1 的百万行隔离样本包含 10 个列存块和 2 个行存块。下表每行独立建基线，两个客户端执行同一条 SQL，变更前后各采样 200 次并校验结果一致。
+
+| 数据分布与优化 | 原 SQL | 变更前 P95 | 变更后 P95 | P95 降幅 |
+| --- | --- | ---: | ---: | ---: |
+| 偏斜分布，Bloom | `SELECT device FROM public.scale_events WHERE payload=md5('20123')` | 307.190 ms | 195.489 ms | 36.4% |
+| 偏斜分布，minmax | `SELECT sum(reading) FROM public.scale_events WHERE reading BETWEEN 20010 AND 20025` | 174.821 ms | 168.250 ms | 3.8% |
+| 偏斜分布，设备分段 | `SELECT device,count(*) FROM public.scale_events WHERE device<4 GROUP BY device ORDER BY device` | 299.737 ms | 285.196 ms | 4.9% |
+| 均匀分布，Bloom | `SELECT device FROM public.scale_events WHERE payload=md5('20123')` | 311.048 ms | 314.974 ms | −1.3% |
+
+偏斜样本的 `minmax` 范围查询使用了新元数据，P95 降幅低于 20% 验收目标。均匀样本的 Bloom 等值查询出现小幅延迟上升。用 `PGIS_HYPERCORE_QUERY=equality`、`range` 或 `grouped` 单独采样相应查询，结合 `PGIS_HYPERCORE_OPTIMIZATION` 选择每轮改动。
 
 ## Hypercore
 
