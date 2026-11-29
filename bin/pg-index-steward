@@ -32,7 +32,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.41.0'
+VERSION = '3.42.0'
 
 
 class DatabaseError(RuntimeError):
@@ -1295,8 +1295,7 @@ def propose_hypercore(db, deltas, policy):
     if (policy['paused'] or not policy['hypercore_changes'] or not policy['hypercore_auto']
             or not policy['allowed_tables']):
         return
-    pair = db.one(f"SELECT * FROM {SCHEMA}.timescale_pair_status()")
-    if not pair or pair['support'] != 'production' or pair['timescaledb_version'] != '2.32.1':
+    if not db.one(f"SELECT {SCHEMA}.hypercore_pair_ready() AS ready")['ready']:
         return
     candidates = {}
     for query in islice((q for q in deltas if q['calls'] >= MIN_CALLS and q['elapsed'] >= MIN_TOTAL_MS), 30):
@@ -2061,9 +2060,8 @@ def start_hypercore_observation(db, job, parent, completed_count, before_bytes, 
 
 def hypercore_configure(db, job, cfg, policy):
     detail = job['detail']
-    pair = db.one(f"SELECT * FROM {SCHEMA}.timescale_pair_status()")
-    if not pair or pair['support'] != 'production' or pair['timescaledb_version'] != '2.32.1':
-        update_job(db, job, 'failed', 'Hypercore pair requires validation', 'hypercore_version')
+    if not db.one(f"SELECT {SCHEMA}.hypercore_pair_ready() AS ready")['ready']:
+        defer_job(db, job, 'hypercore_version', policy)
         return False
     # Let the oldest pending columnstore change finish before applying another layout.
     if db.one(f"""SELECT EXISTS(SELECT FROM {SCHEMA}.jobs WHERE target={job['target']} AND id<{job['id']}

@@ -31,10 +31,21 @@ export PGHOST="$tmp/socket" PGDATABASE=postgres
 sql() { "$bin/psql" -X -v ON_ERROR_STOP=1 -Atq "$@"; }
 worker() { python3 "$root/bin/pg-index-steward" --libpq "$lib/libpq.so.5" --once "$@"; }
 same() { [[ $1 == "$2" ]] || { printf 'expected %s, got %s\n' "$2" "$1" >&2; exit 1; }; }
-sql <<'SQL'
+if [[ ${PGIS_TEST_PG19_CANDIDATE:-0} == 1 ]]; then
+    sql <<'SQL'
 CREATE EXTENSION timescaledb;
 CREATE EXTENSION pg_stat_statements;
 CREATE EXTENSION pg_index_steward;
+INSERT INTO index_steward.timescale_compatibility
+    SELECT 19,extversion,'definition',false FROM pg_extension WHERE extname='timescaledb';
+INSERT INTO index_steward.hypercore_compatibility
+    SELECT 19,extversion FROM pg_extension WHERE extname='timescaledb';
+SQL
+fi
+sql <<'SQL'
+CREATE EXTENSION IF NOT EXISTS timescaledb;
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+CREATE EXTENSION IF NOT EXISTS pg_index_steward;
 CREATE TABLE public.telemetry(ts timestamptz NOT NULL, device integer, reading integer, payload text, device_group integer);
 SELECT create_hypertable('public.telemetry','ts',chunk_time_interval=>interval '1 day');
 ALTER TABLE public.telemetry SET (timescaledb.enable_columnstore=true,timescaledb.orderby='ts');
@@ -43,6 +54,7 @@ INSERT INTO public.telemetry SELECT '2026-01-01 UTC'::timestamptz+i*interval '0.
 SELECT compress_chunk(c) FROM show_chunks('public.telemetry') c;
 ANALYZE public.telemetry;
 SQL
+same "$(sql -c 'SELECT index_steward.hypercore_pair_ready() AND NOT timescale_experimental FROM index_steward.policy')" t
 same "$(sql -c "SELECT count(*) FROM index_steward.timescale_storage('public.telemetry') WHERE storage='columnstore'")" 1
 same "$(sql -c "SELECT index_steward.hypercore_settings('public.telemetry')->>'orderby'")" ts
 point="SELECT device FROM public.telemetry WHERE payload=md5('20123')"

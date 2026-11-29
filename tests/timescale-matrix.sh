@@ -27,13 +27,23 @@ same() { [[ $1 == "$2" ]] || { printf 'expected %s, got %s\n' "$2" "$1" >&2; exi
 sql <<'SQL'
 CREATE EXTENSION timescaledb;
 CREATE EXTENSION pg_stat_statements;
-CREATE EXTENSION pg_index_steward VERSION '3.20.0';
-ALTER EXTENSION pg_index_steward UPDATE;
 CREATE TABLE public.matrix_events(ts timestamptz NOT NULL, device integer NOT NULL, reading integer NOT NULL, payload text);
 SELECT create_hypertable('public.matrix_events','ts',chunk_time_interval=>interval '1 day');
 INSERT INTO public.matrix_events SELECT '2026-01-01 UTC'::timestamptz + i*interval '30 seconds',
     i%1000,i,repeat('a',200) FROM generate_series(0,9999) i;
 ANALYZE public.matrix_events;
+CREATE EXTENSION pg_index_steward VERSION '3.40.0';
+INSERT INTO index_steward.jobs(action,target,signature,detail,state,reason)
+    VALUES ('create','public.matrix_events'::regclass,'upgrade-evidence','{}','queued','replication_lag');
+ALTER EXTENSION pg_index_steward UPDATE;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM index_steward.jobs WHERE id=1 AND signature='upgrade-evidence'
+                    AND state='queued' AND reason='replication_lag') THEN
+        RAISE EXCEPTION 'Upgrade did not preserve pending work';
+    END IF;
+END $$;
+DELETE FROM index_steward.jobs WHERE signature='upgrade-evidence';
+ALTER TABLE index_steward.jobs ALTER COLUMN id RESTART WITH 1;
 UPDATE index_steward.policy SET min_free_bytes=0,ddl_per_cycle=2;
 SQL
 has_wal_policy=$(sql -c "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='index_steward.policy'::regclass AND attname='timescale_min_wal_free_bytes')")
@@ -44,12 +54,20 @@ fi
 same "$(sql -c "SELECT extversion FROM pg_extension WHERE extname='timescaledb'")" "$version"
 if [[ ${PGIS_TEST_PG19_CANDIDATE:-0} == 1 ]]; then
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-    sql -c "INSERT INTO index_steward.timescale_compatibility VALUES (19,'$version','definition',false) ON CONFLICT DO NOTHING"
+    same "$(sql -c "SELECT (current_setting('server_version_num')::int/10000)=19 AND NOT timescale_experimental FROM index_steward.policy")" t
+    sql -c "INSERT INTO index_steward.timescale_compatibility VALUES (19,'$version','definition',false)
+        ON CONFLICT (pg_major,extension_version) DO UPDATE SET experimental=false"
+    if [[ $(sql -c "SELECT to_regprocedure('index_steward.hypercore_pair_ready()') IS NOT NULL") == t ]]; then
+        same "$(sql -c 'SELECT index_steward.hypercore_pair_ready()')" f
+    fi
 fi
 if [[ $experimental == ON ]]; then
     same "$(sql -c "SELECT support||':'||execution_enabled FROM index_steward.timescale_pair_status()")" experimental:false
     sql -c "UPDATE index_steward.policy SET timescale_experimental=true"
     same "$(sql -c "SELECT support||':'||execution_enabled FROM index_steward.timescale_pair_status()")" experimental:true
+    if [[ $(sql -c "SELECT to_regprocedure('index_steward.hypercore_pair_ready()') IS NOT NULL") == t ]]; then
+        same "$(sql -c 'SELECT index_steward.hypercore_pair_ready()')" f
+    fi
 else
     same "$(sql -c "SELECT support||':'||execution_enabled FROM index_steward.timescale_pair_status()")" production:true
 fi

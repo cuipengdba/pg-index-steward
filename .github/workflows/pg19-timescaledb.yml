@@ -71,6 +71,8 @@ jobs:
         run: |
           bash tests/timescale-matrix.sh /tmp/pgis-pg19/bin/pg_config "$TS_VERSION" OFF
           bash tests/timescale-large.sh /tmp/pgis-pg19/bin/pg_config
+      - name: Qualify Hypercore separately
+        run: bash tests/hypercore.sh /tmp/pgis-pg19/bin/pg_config
 
   record:
     needs: [upstream, qualify]
