@@ -46,10 +46,12 @@ same "$(sql "SELECT extversion FROM pg_extension WHERE extname='pg_index_steward
 sql 'CREATE DATABASE steward_fresh_install' >/dev/null
 PGDATABASE=steward_fresh_install sql 'CREATE EXTENSION pg_stat_statements; CREATE EXTENSION pg_index_steward' >/dev/null
 same "$(PGDATABASE=steward_fresh_install sql "SELECT extversion FROM pg_extension WHERE extname='pg_index_steward'")" "$version"
-sql 'CREATE DATABASE steward_upgrade_30' >/dev/null
-PGDATABASE=steward_upgrade_30 psql -q <<'SQL'
+previous_stable=${PGIS_TEST_UPGRADE_FROM:-3.30.0}
+[[ $previous_stable == 3.30.0 || $previous_stable == 3.40.0 ]]
+sql 'CREATE DATABASE steward_upgrade_direct' >/dev/null
+PGDATABASE=steward_upgrade_direct psql -q -v previous_stable="$previous_stable" <<'SQL'
 CREATE EXTENSION pg_stat_statements;
-CREATE EXTENSION pg_index_steward VERSION '3.30.0';
+CREATE EXTENSION pg_index_steward VERSION :'previous_stable';
 CREATE TABLE public.legacy_events(ts int);
 UPDATE index_steward.policy SET rollout_percent=70;
 INSERT INTO index_steward.jobs(action,target,signature,detail,state,reason)
@@ -60,10 +62,10 @@ GRANT USAGE ON SCHEMA index_steward TO steward_reporter;
 GRANT EXECUTE ON FUNCTION index_steward.maintenance_report(integer) TO steward_reporter;
 GRANT EXECUTE ON FUNCTION index_steward.timeseries_report(integer) TO steward_reporter;
 SQL
-same "$(PGDATABASE=steward_upgrade_30 sql "SELECT rollout_percent FROM index_steward.policy")" 70
-same "$(PGDATABASE=steward_upgrade_30 sql "SELECT state||':'||reason FROM index_steward.jobs WHERE signature='retained'")" queued:55P03
-same "$(PGDATABASE=steward_upgrade_30 sql "SELECT has_table_privilege('steward_reporter','index_steward.jobs','SELECT')")" f
-PGDATABASE=steward_upgrade_30 PGUSER=steward_reporter worker --report --days 7 | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]["report"]; assert r["days"] == 7 and r["jobs"]["pending"] == 1 and r["blockers"][0]["reason"] == "55P03"; ts=r["timeseries"]; assert ts["pair"]["support"] == "not_installed" and ts["jobs"][0]["pending"] == 1 and ts["blockers"][0]["reason"] == "55P03"'
+same "$(PGDATABASE=steward_upgrade_direct sql "SELECT rollout_percent FROM index_steward.policy")" 70
+same "$(PGDATABASE=steward_upgrade_direct sql "SELECT state||':'||reason FROM index_steward.jobs WHERE signature='retained'")" queued:55P03
+same "$(PGDATABASE=steward_upgrade_direct sql "SELECT has_table_privilege('steward_reporter','index_steward.jobs','SELECT')")" f
+PGDATABASE=steward_upgrade_direct PGUSER=steward_reporter worker --report --days 7 | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]["report"]; assert r["days"] == 7 and r["jobs"]["pending"] == 1 and r["blockers"][0]["reason"] == "55P03"; ts=r["timeseries"]; assert ts["pair"]["support"] == "not_installed" and ts["jobs"][0]["pending"] == 1 and ts["blockers"][0]["reason"] == "55P03"'
 sql 'CREATE DATABASE steward_upgrade_steps' >/dev/null
 PGDATABASE=steward_upgrade_steps sql "CREATE EXTENSION pg_stat_statements; CREATE EXTENSION pg_index_steward VERSION '3.30.0'" >/dev/null
 current_minor=${version#3.}

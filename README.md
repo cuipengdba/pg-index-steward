@@ -13,8 +13,9 @@ PG Index Steward 根据 `pg_stat_statements` 的自然流量统计生成索引�
 从 [GitHub Releases](https://github.com/cuipengdba/pg-index-steward/releases) 下载本机架构的 `.tar.gz`。两个架构包各自包含 PG14、15、16、17、18、19 对应的动态库。Linux 预编译包面向 glibc 环境。自定义 PostgreSQL 二进制 ABI、不同 C 库或系统装载失败时，使用目标实例的 `pg_config` 源码编译。PG14 上游维护已结束。
 
 ```bash
-tar -xzf pg-index-steward-3.40.0-linux-x86_64.tar.gz
-cd pg-index-steward-3.40.0-linux-x86_64
+version=3.50.0
+tar -xzf "pg-index-steward-$version-linux-x86_64.tar.gz"
+cd "pg-index-steward-$version-linux-x86_64"
 sudo ./install.sh \
   --pg-config /opt/pgsql/bin/pg_config \
   --data-dir /srv/pgsql/data \
@@ -31,7 +32,7 @@ CREATE EXTENSION IF NOT EXISTS pg_index_steward;
 SELECT * FROM index_steward.settings();
 ```
 
-升级已有实例时，先停止执行器并备份数据库和原安装包，再用新安装包的 `--files-only` 更新文件。安排重启 PostgreSQL 加载新动态库，在各目标数据库执行 `ALTER EXTENSION pg_index_steward UPDATE TO '3.40.0';`，核对配置与 `SELECT * FROM index_steward.status();` 后恢复执行器。执行器版本通过 `pg-index-steward --version` 查看，须与目标数据库中的扩展版本一致。升级 SQL 从 0.1.0 起逐级保留现有策略和队列。回退整个扩展版本时，使用升级前备份恢复扩展的数据库对象和原安装包。
+升级已有实例时，先停止执行器并备份数据库和原安装包，再用新安装包的 `--files-only` 更新文件。安排重启 PostgreSQL 加载新动态库，在各目标数据库执行 `ALTER EXTENSION pg_index_steward UPDATE TO '3.50.0';`，核对配置与 `SELECT * FROM index_steward.status();` 后恢复执行器。执行器版本通过 `pg-index-steward --version` 查看，须与目标数据库中的扩展版本一致。升级 SQL 从 0.1.0 起逐级保留现有策略和队列。回退整个扩展版本时，使用升级前备份恢复扩展的数据库对象和原安装包。
 
 未使用 systemd 时，可以由已有任务管理器执行以下命令，或去掉 `--once` 作为常驻进程。使用 libpq 原有的本机连接参数或认证文件指定目标。
 
@@ -179,13 +180,13 @@ pg-index-steward --report --days 30 --service primary_a --service primary_b
 
 ## 测试、打包与发布
 
-`tests/integration.sh`、`tests/recovery.sh` 和 `tests/failover.sh` 使用独立临时 PGDATA，覆盖安装、升级、锁冲突恢复、分区任务、主备切换和混合读写。GitHub Actions 在原生 x86_64 与 ARM64 runner 上分别验证 PG14–19。已发布功能和更早版本路线见 [CHANGELOG](CHANGELOG.md) 与 [ROADMAP](ROADMAP.md)。
+`tests/integration.sh`、`tests/recovery.sh` 和 `tests/failover.sh` 使用独立临时 PGDATA，覆盖安装、升级、锁冲突恢复、分区任务、主备切换和混合读写。GitHub Actions 在原生 x86_64 与 ARM64 runner 上分别验证 PG14–19。离线升级从已发布的 v3.40.0 签名包开始，使用隔离数据库验证配置、队列与已有索引。测试规模与结果见 [验收记录](BENCHMARKS.md)，版本变更见 [CHANGELOG](CHANGELOG.md) 与 [ROADMAP](ROADMAP.md)。
 
 下载包、`SHA256SUMS` 和 `provenance.jsonl` 后可核对哈希和 GitHub 构建签名。完全离线校验时，在联网环境提前运行 `gh attestation trusted-root > trusted_root.jsonl` 并携带可信根及校验工具。
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify pg-index-steward-3.40.0-linux-x86_64.tar.gz \
+gh attestation verify pg-index-steward-3.50.0-linux-x86_64.tar.gz \
   --repo cuipengdba/pg-index-steward --bundle provenance.jsonl \
   --custom-trusted-root trusted_root.jsonl
 ```

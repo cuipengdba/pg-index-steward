@@ -62,6 +62,8 @@ def main():
     trials = int(os.environ.get('PGIS_HYPERCORE_TRIALS', 20))
     if not 1 <= clients <= 8 or not 1 <= trials <= 200:
         raise ValueError('Benchmark expects 1–8 clients and 1–200 trials per client')
+    selected = os.environ.get('PGIS_HYPERCORE_QUERY')
+    queries = {selected: QUERIES[selected]} if selected else QUERIES
 
     def connect():
         db = database(library, '')
@@ -70,8 +72,8 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1 if cold else clients) as pool:
         pending = [pool.submit(measure_query, connect, label, query, worker, 0 if cold else trials)
-                   for label, query in QUERIES.items() for worker in range(1 if cold else clients)]
-        samples = {label: {'durations': []} for label in QUERIES}
+                   for label, query in queries.items() for worker in range(1 if cold else clients)]
+        samples = {label: {'durations': []} for label in queries}
         for future in concurrent.futures.as_completed(pending):
             label, worker, digest, plan, durations = future.result()
             sample = samples[label]
@@ -81,7 +83,8 @@ def main():
             sample['durations'].extend(durations)
             if worker == 0:
                 sample['plan'] = plan
-    report = {'stage': stage, 'cache': 'post_restart_shared_buffers' if cold else 'warm', 'samples': samples}
+    report = {'stage': stage, 'cache': 'post_restart_shared_buffers' if cold else 'warm',
+              'clients': 1 if cold else clients, 'samples': samples}
     if not cold:
         for sample in samples.values():
             sample['p95_ms'] = sorted(sample['durations'])[math.ceil(len(sample['durations']) * .95) - 1]

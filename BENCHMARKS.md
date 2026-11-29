@@ -1,5 +1,25 @@
 # 时序查询与恢复验收
 
+## v3.41.0–v3.50.0 验收进度
+
+| 验收项目 | 已观察结果 |
+| --- | --- |
+| PG19 与 TimescaleDB | 2026 年 11 月 29 日探测的最新正式版为 2.32.1。默认构建未包含 PG19，Steward 的 PG19 组合按实验级别处理。 |
+| 同一任务跨资源故障恢复 | PG18.7 和 TimescaleDB 2.32.1 的 16 块用例通过。磁盘、根表锁与复制回放保护依次触发。执行后端在提交 4 块索引后终止，隔离旧主并提升备库后，原任务自动清理和重建，根索引有效，覆盖 16/16，原查询结果和已有索引通过检查。 |
+| 100、250 和 500 GiB 超表 | 容量检查已通过负向用例。完整数据规模等待可用的独立测试卷。 |
+| Hypercore 亿行负载 | 限流隔离测试进行中。热缓存对照记录原始样本与 P95，重启采样观察 PostgreSQL 共享缓冲区。 |
+| 72 小时混合故障 | 持续运行中。首轮锁与磁盘、构建中断、回放与切主、组合故障链通过。 |
+
+大规模模式在初始化数据库前检查独立挂载卷。100、250、500 GiB 模式分别需要至少 450、1,100、2,200 GiB 空闲空间，容纳主备两份数据、WAL 和执行器的建索引余量。以下示例使用专用测试卷，磁盘故障阶段会临时占用大部分空闲空间。
+
+```bash
+PGIS_LARGE_DATA_VOLUME=/mnt/steward-test \
+PGIS_SCALE_REPORT=/tmp/steward-recovery-500.json \
+bash tests/failover.sh /path/to/isolated/pg_config scale resource500
+```
+
+持续测试可使用 `PGIS_SOAK_SECONDS=259200 PGIS_SOAK_RESOURCE_CHAIN=1` 运行 `tests/timescale-soak.sh`。脚本输出逐轮验收日志和组合故障的 JSON，达到指定时长后生成 `completed`。
+
 ## Hypercore
 
 隔离测试使用 PostgreSQL 18.7 和 TimescaleDB 2.32.1。1,000 万条确定性样本跨 16 个块，12 个列存块和 4 个行存块。并发测试对每种 SQL 运行 80 次，四个客户端并行。对比改动前后的原 SQL、结果摘要与 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`。重启实例后另取首轮执行计划观察 PostgreSQL 共享缓冲区冷启动，操作系统页缓存保留。
