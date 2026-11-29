@@ -6,27 +6,64 @@ bin=$("$cfg" --bindir)
 lib=$("$cfg" --libdir)
 mode=${2:-native}
 size=${3:-smoke}
-if [[ $size == resource ]]; then
-    [[ $mode == scale && -n ${PGIS_LARGE_DATA_VOLUME:-} ]]
-    [[ $(findmnt -rn -o TARGET --mountpoint "$PGIS_LARGE_DATA_VOLUME") == "$PGIS_LARGE_DATA_VOLUME" ]]
+large_resource=false
+case "$size" in
+    smoke|full) ;;
+    resource) large_resource=true; minimum_gib=50; chunk_count=512; rows_per_chunk=53000 ;;
+    resource-smoke) large_resource=true; minimum_gib=0; chunk_count=16; rows_per_chunk=128; minimum_free_mib=128 ;;
+    resource100) large_resource=true; minimum_gib=100; chunk_count=1024; rows_per_chunk=53000; minimum_free_mib=$((450*1024)) ;;
+    resource250) large_resource=true; minimum_gib=250; chunk_count=2048; rows_per_chunk=65000; minimum_free_mib=$((1100*1024)) ;;
+    resource500) large_resource=true; minimum_gib=500; chunk_count=4096; rows_per_chunk=65000; minimum_free_mib=$((2200*1024)) ;;
+    *) printf 'Unknown test size %s\n' "$size" >&2; exit 2 ;;
+esac
+if $large_resource; then
+    if [[ $mode != scale || -z ${PGIS_LARGE_DATA_VOLUME:-} ]]; then
+        printf '%s requires scale mode and a dedicated mounted test volume\n' "$size" >&2
+        exit 2
+    fi
+    volume=$(realpath "$PGIS_LARGE_DATA_VOLUME")
+    if [[ $volume == / || $volume == /home || $volume == /var || $volume == /tmp ||
+          $(findmnt -rn -o TARGET --mountpoint "$volume") != "$volume" ]]; then
+        printf '%s is not a dedicated mount point\n' "$volume" >&2
+        exit 2
+    fi
+    if [[ $size != resource ]]; then
+        # Both copies and the build reserve must fit on the dedicated test volume.
+        # Reject bind mounts of the host filesystems as a source of extra capacity.
+        for path in / /home /var/tmp; do
+            if [[ $(stat -c %d "$volume") == "$(stat -c %d "$path")" ]]; then
+                printf '%s uses the same filesystem as %s\n' "$volume" "$path" >&2
+                exit 2
+            fi
+        done
+        available=$(df -B1 --output=avail "$volume" | tail -1)
+        required=$((minimum_free_mib * 1024 * 1024))
+        if ((available < required)); then
+            printf '%s requires %s bytes free on the dedicated volume, available %s\n' "$size" "$required" "$available" >&2
+            exit 1
+        fi
+    fi
 fi
 preload=pg_stat_statements,pg_index_steward
 if [[ $mode != native ]]; then preload=timescaledb,$preload; fi
 tmp=$(mktemp -d /tmp/pgis-ha.XXXXXX)
 primary="$tmp/primary"
 standby="$tmp/standby"
-if [[ $size == resource ]]; then
-    primary=$(mktemp -d "$PGIS_LARGE_DATA_VOLUME/primary.XXXXXX")
+if $large_resource; then
+    primary=$(mktemp -d "$volume/pgis-resource.XXXXXX")/primary
+    if [[ $size != resource ]]; then standby="${primary%/*}/standby"; fi
 fi
 cleanup() {
     rc=$?
-    if ((rc)); then tail -n 30 "$tmp/primary.log" "$tmp/standby.log" >&2 || true; fi
+    if ((rc)); then tail -n 30 "$tmp/primary.log" "$tmp/standby.log" "$tmp/interrupted-worker.log" >&2 || true; fi
     "$bin/pg_ctl" -D "$standby" -m fast stop >/dev/null 2>&1 || true
     "$bin/pg_ctl" -D "$primary" -m fast stop >/dev/null 2>&1 || true
-    if [[ $size == resource ]]; then rm -rf -- "$primary" "$primary.filler"; fi
+    if $large_resource; then rm -rf -- "${primary%/*}"; fi
     rm -rf -- "$tmp"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 unset PGPORT PGUSER PGSERVICE PGOPTIONS PGHOSTADDR PGREQUIRESSL PGSSLMODE PGPASSFILE PGDATABASE
 export PGDATABASE=postgres
 export PGHOST="$tmp/main-sock"
@@ -40,13 +77,17 @@ timescaledb.telemetry_level = 'off'
 timezone = 'UTC'
 pg_index_steward.maintenance_window = '$(date -u -d "1 hour ago" +%H:%M)-$(date -u -d "1 hour" +%H:%M)'
 EOF
-if [[ $size == resource ]]; then
+if $large_resource; then
     cat >> "$primary/postgresql.conf" <<EOF
 max_wal_size = '8GB'
 wal_compression = on
 autovacuum = off
+max_locks_per_transaction = 512
 pg_index_steward.maintenance_window = '$(date -u -d '1 hour ago' +%H:%M)-$(date -u -d '2 hours ago' +%H:%M)'
 EOF
+    if [[ $size == resource-smoke ]]; then
+        printf "max_wal_size = '128MB'\nmin_wal_size = '32MB'\n" >> "$primary/postgresql.conf"
+    fi
 fi
 "$bin/pg_ctl" -D "$primary" -l "$tmp/primary.log" -w start >/dev/null
 sql() { "$bin/psql" -X -v ON_ERROR_STOP=1 -Atq "$@"; }
@@ -77,26 +118,37 @@ if [[ $mode == scale ]]; then
     rows=64
     chunks=128
     if [[ $size == full ]]; then rows=50000; fi
-    if [[ $size == resource ]]; then rows=53000; chunks=512; fi
-    sql -v rows="$rows" -v last="$((chunks-1))" <<'SQL'
+    if $large_resource; then rows=$rows_per_chunk; chunks=$chunk_count; fi
+    sql <<'SQL'
 CREATE EXTENSION timescaledb;
 CREATE TABLE public.events(ts timestamptz NOT NULL,device int NOT NULL,payload text);
 ALTER TABLE public.events ALTER COLUMN payload SET STORAGE PLAIN;
 SELECT create_hypertable('public.events','ts',chunk_time_interval=>interval '1 day');
+SQL
+    batch=$chunks
+    if $large_resource; then batch=16; fi
+    for ((first=0; first<chunks; first+=batch)); do
+        last=$((first + batch - 1))
+        sql -v rows="$rows" -v first="$first" -v last="$last" <<'SQL'
 INSERT INTO public.events
 SELECT '2025-01-01 UTC'::timestamptz+d*interval '1 day'+i*interval '1 second',
    i%1024,repeat(md5((i+d)::text),57)
-FROM generate_series(0,:last) d CROSS JOIN generate_series(1,:rows) i;
+FROM generate_series(:first,:last) d CROSS JOIN generate_series(1,:rows) i;
 SQL
+        if $large_resource; then printf 'Loaded %s/%s chunks\n' "$((last+1))" "$chunks"; fi
+    done
     sql -c "SELECT sum(pg_relation_size(c)),count(*) FROM show_chunks('public.events') c"
     if [[ $size == full ]]; then
         check "$(sql -c "SELECT sum(pg_relation_size(c))>=10::bigint*1024*1024*1024 FROM show_chunks('public.events') c")" t
     fi
-    if [[ $size == resource ]]; then
+    if $large_resource; then
         bytes=$(sql -c "SELECT sum(pg_relation_size(c)) FROM show_chunks('public.events') c")
-        ((bytes >= 50 * 1024 * 1024 * 1024))
-        check "$(sql -c "SELECT count(*) FROM show_chunks('public.events')")" 512
-        sql -c "UPDATE index_steward.policy SET timescale_build_mib_per_second=128,ddl_timeout_seconds=7200"
+        ((bytes >= minimum_gib * 1024 * 1024 * 1024))
+        check "$(sql -c "SELECT count(*) FROM show_chunks('public.events')")" "$chunks"
+        sql -c "UPDATE index_steward.policy SET timescale_build_mib_per_second=128,ddl_timeout_seconds=14400"
+        if [[ $size == resource-smoke ]]; then
+            sql -c "UPDATE index_steward.policy SET timescale_min_wal_free_bytes=16777216,failover_grace_seconds=0"
+        fi
         sql -c 'CHECKPOINT'
     fi
 fi
@@ -129,7 +181,7 @@ cat >> "$standby/postgresql.conf" <<EOF
 unix_socket_directories = '$tmp/standby-sock'
 EOF
 standby_wait=60
-if [[ $size == resource ]]; then standby_wait=1800; fi
+if $large_resource; then standby_wait=1800; fi
 "$bin/pg_ctl" -D "$standby" -l "$tmp/standby.log" -t "$standby_wait" -w start >/dev/null
 old_socket=$PGHOST
 export PGHOST="$tmp/standby-sock"
@@ -183,18 +235,32 @@ if [[ $mode == scale ]]; then
         cycle
         sleep 1.1
     fi
-    if [[ $size == resource ]]; then
-        original="SELECT count(*),min(ts) FROM public.events WHERE device=42 AND ts>='2025-01-05 UTC'"
+    if $large_resource; then
+        original="SELECT count(*),min(ts) FROM public.events WHERE device=42 AND ts>='2025-01-05 UTC' AND ts<'2025-01-07 UTC'"
         expected=$(sql -c "$original")
         free=$(df -B1 --output=avail "$primary" | tail -1)
-        slack=$((free-2*bytes))
-        ((slack > 2 * 1024 * 1024 * 1024))
-        fallocate -l "$((slack+1024*1024*1024))" "$primary.filler"
+        slack=$((free - 2*bytes))
+        # Keep room for PostgreSQL bookkeeping while forcing the data guard to fail.
+        if ((slack > 0)); then fallocate -l "$((slack + bytes/4))" "$primary.filler"; fi
         cycle
         check "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$job")" queued:disk_headroom
         sql -c "SELECT detail->'resource_check' FROM index_steward.jobs WHERE id=$job"
-        rm -- "$primary.filler"
+        rm -f -- "$primary.filler"
         sleep 1.1
+        if [[ $size == resource500 || $size == resource-smoke ]]; then
+            # Block DDL at the root without blocking the read-only inventory.
+            coproc resource_locker { sql; }
+            lock_pid=$resource_locker_PID
+            exec {lock_in}>&"${resource_locker[1]}" {lock_out}<&"${resource_locker[0]}"
+            printf '%s\n' 'BEGIN;' 'LOCK TABLE ONLY public.events IN SHARE UPDATE EXCLUSIVE MODE;' "SELECT 'locked';" >&"$lock_in"
+            read -r -t 10 -u "$lock_out" locked
+            check "$locked" locked
+            cycle
+            check "$(sql -c "SELECT state||':'||reason FROM index_steward.jobs WHERE id=$job")" queued:55P03
+            printf '%s\n' 'ROLLBACK;' '\q' >&"$lock_in"
+            wait "$lock_pid"
+            sleep 1.1
+        fi
     fi
     PGHOST="$tmp/standby-sock" sql -c "SELECT pg_wal_replay_pause()" >/dev/null
     replay_paused="SELECT pg_get_wal_replay_pause_state()='paused'"
@@ -205,13 +271,13 @@ if [[ $mode == scale ]]; then
     check "$(PGHOST="$tmp/standby-sock" sql -c "$replay_paused")" t
     sql -c "SELECT count(pg_logical_emit_message(false,'steward-scale',repeat('w',1048576))) FROM generate_series(1,72);
             SELECT 1"
-    if [[ $size != resource ]]; then sql -c "SELECT drop_chunks('public.events',older_than=>'2025-01-02 UTC'::timestamptz)"; fi
+    if ! $large_resource; then sql -c "SELECT drop_chunks('public.events',older_than=>'2025-01-02 UTC'::timestamptz)"; fi
     check "$(sql -c "SELECT EXISTS(SELECT FROM pg_stat_replication WHERE application_name='steward_reader'
         AND pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)>67108864)")" t
     if [[ $chain == t && $size == smoke ]]; then
         sql -c "SELECT pg_drop_replication_slot('steward_held_wal')"
     fi
-    if [[ $size != resource ]]; then
+    if ! $large_resource; then
         cat >"$tmp/events.sql" <<'EOF'
 SELECT count(*) FROM public.events WHERE ts >= '2025-01-03 UTC' AND ts < '2025-01-04 UTC' AND device=12;
 INSERT INTO public.events VALUES ('2025-05-10 UTC',-1,'new'), ('2025-01-03 UTC',-1,'late');
@@ -224,7 +290,7 @@ EOF
     if [[ $chain == t && $size == smoke ]]; then
         grep -q '"event":"blocker_changed".*"reason":"timescale_retained_wal->replication_lag"' "$tmp/primary.log"
     fi
-    if [[ $size != resource ]]; then wait "$load_pid"; fi
+    if ! $large_resource; then wait "$load_pid"; fi
     PGHOST="$tmp/standby-sock" sql -c "SELECT pg_wal_replay_resume()" >/dev/null
     lsn=$(sql -c 'SELECT pg_current_wal_flush_lsn()')
     export PGHOST="$tmp/standby-sock"
@@ -233,18 +299,84 @@ EOF
         sleep .1
     done
     check "$(sql -c "SELECT pg_last_wal_replay_lsn()>='$lsn'::pg_lsn")" t
-    if [[ $size == resource ]]; then
+    if $large_resource; then
         export PGHOST="$old_socket"
         sleep 1.1
-        for _ in 1 2; do
+        committed_chunks=0
+        validation_log="$tmp/primary.log"
+        if [[ $size == resource500 || $size == resource-smoke ]]; then
+            # Interrupt real DDL after it has committed a subset of child indexes.
+            position=$((chunks / 4))
+            chunk=$(sql -c "SELECT c FROM show_chunks('public.events') c ORDER BY c::oid OFFSET $position LIMIT 1")
+            prior_index=$(sql -c "SELECT indexrelid FROM pg_index WHERE indrelid='public.events'::regclass AND indisvalid")
+            [[ $prior_index =~ ^[0-9]+$ ]]
+            coproc chunk_locker { sql; }
+            lock_pid=$chunk_locker_PID
+            exec {lock_in}>&"${chunk_locker[1]}" {lock_out}<&"${chunk_locker[0]}"
+            printf '%s\n' 'BEGIN;' "LOCK $chunk IN SHARE UPDATE EXCLUSIVE MODE;" "SELECT 'locked';" >&"$lock_in"
+            read -r -t 10 -u "$lock_out" locked
+            check "$locked" locked
+            cycle > "$tmp/interrupted-worker.log" 2>&1 &
+            worker_pid=$!
+            deadline=$((SECONDS+14400))
+            victim=''
+            while ((SECONDS < deadline)) && kill -0 "$worker_pid" 2>/dev/null; do
+                victim=$(sql -c "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l USING(pid)
+                    WHERE a.application_name='pg-index-steward' AND a.query LIKE 'CREATE INDEX %'
+                    AND NOT l.granted AND l.relation='$chunk'::regclass")
+                [[ -z $victim ]] || break
+                sleep .2
+            done
+            [[ $victim =~ ^[0-9]+$ ]]
+            check "$(sql -c "SELECT pg_terminate_backend($victim,5000)")" t
+            wait "$worker_pid" || true
+            check "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$job")" running
+            interrupted_index=$(sql -c "SELECT detail->>'index' FROM index_steward.jobs WHERE id=$job")
+            committed_chunks=$(sql -c "SELECT count(*) FROM pg_class c JOIN pg_index i ON i.indexrelid=c.oid
+                JOIN pg_inherits h ON h.inhrelid=i.indrelid
+                WHERE h.inhparent='public.events'::regclass AND right(c.relname,length('$interrupted_index'))='$interrupted_index'")
+            check "$committed_chunks" "$position"
+            printf '%s\n' 'ROLLBACK;' '\q' >&"$lock_in"
+            wait "$lock_pid"
+            lsn=$(sql -c 'SELECT pg_current_wal_flush_lsn()')
+            export PGHOST="$tmp/standby-sock"
+            deadline=$((SECONDS+1800))
+            while ((SECONDS < deadline)); do
+                [[ $(sql -c "SELECT pg_last_wal_replay_lsn()>='$lsn'::pg_lsn") == t ]] && break
+                sleep 1
+            done
+            check "$(sql -c "SELECT pg_last_wal_replay_lsn()>='$lsn'::pg_lsn")" t
+            "$bin/pg_ctl" -D "$primary" -m immediate -w stop >/dev/null
+            test ! -S "$old_socket/.s.PGSQL.5432" || ! PGHOST="$old_socket" "$bin/pg_isready" >/dev/null
+            "$bin/pg_ctl" -D "$standby" -w promote >/dev/null
+            check "$(sql -c 'SELECT pg_is_in_recovery()')" f
+            validation_log="$tmp/standby.log"
+        fi
+        deadline=$((SECONDS+1800))
+        while ((SECONDS < deadline)); do
             cycle
-            [[ $(sql -c "SELECT state FROM index_steward.jobs WHERE id=$job") == done ]] && break
+            state=$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$job")
+            [[ $state == done ]] && break
+            check "$state" queued
+            sleep 2
         done
-        check "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$job")" done:512
+        check "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$job")" "done:$chunks"
         check "$(sql -c "SELECT indisvalid FROM pg_index WHERE indexrelid=(SELECT (detail->'owned_index'->>'oid')::oid FROM index_steward.jobs WHERE id=$job)")" t
         check "$(sql -c "$original")" "$expected"
+        if ((committed_chunks > 0)); then
+            check "$(sql -c "SELECT indisvalid FROM pg_index WHERE indexrelid=$prior_index")" t
+            check "$(sql -c "SELECT to_regclass(format('public.%I','$interrupted_index')) IS NULL")" t
+            grep -q '"event":"timescale_reconciled".*"reason":"timeline_changed"' "$validation_log"
+        fi
         grep -q '"event":"blocker_cleared".*"reason":"replication_lag"' "$tmp/primary.log"
-        printf 'Recovered job %s with all 512 chunks and %s heap bytes\n' "$job" "$bytes"
+        if [[ -n ${PGIS_SCALE_REPORT:-} ]]; then
+            sql -c "SELECT json_build_object('heap_bytes',$bytes,'chunks',$chunks,'job_id',id,'state',state,
+                'coverage',detail->'coverage','build_seconds',detail->'build_elapsed_seconds',
+                'interrupted_after_chunks',$committed_chunks,'promoted',$((committed_chunks > 0))=1,
+                'original_query_verified',true,'root_index_valid',true)
+                FROM index_steward.jobs WHERE id=$job" > "$PGIS_SCALE_REPORT"
+        fi
+        printf 'Recovered job %s with all %s chunks and %s heap bytes\n' "$job" "$chunks" "$bytes"
         exit 0
     fi
     "$bin/pg_ctl" -D "$primary" -m immediate -w stop >/dev/null
