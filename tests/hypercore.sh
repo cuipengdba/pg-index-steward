@@ -149,6 +149,11 @@ CREATE TABLE public.auto_events(ts timestamptz NOT NULL,device int NOT NULL,read
 SELECT create_hypertable('public.auto_events','ts',chunk_time_interval=>interval '1 day');
 ALTER TABLE public.auto_events SET (timescaledb.enable_columnstore=true,timescaledb.orderby='ts');
 INSERT INTO public.auto_events SELECT ts,device,reading,payload FROM public.telemetry;
+UPDATE index_steward.policy SET hypercore_batch_chunks=1;
+INSERT INTO public.auto_events
+SELECT '2026-01-05 UTC'::timestamptz+d*interval '1 day'+i*interval '1 second',
+       i,i,md5((i+d*160000)::text)
+FROM generate_series(0,1) d CROSS JOIN generate_series(1,20000) i;
 SELECT compress_chunk(c) FROM show_chunks('public.auto_events') c;
 ANALYZE public.auto_events;
 UPDATE index_steward.policy SET hypercore_auto=true,hypercore_validate_batches=false,
@@ -239,18 +244,30 @@ same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job"
 feed_canary 2 .5 .5
 same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" observing
 if [[ ${PGIS_HYPERCORE_CANARY_REGRESSION:-0} == 1 ]]; then
-    feed_canary 4 3 3 3
+    feed_canary 4 .1 .1 .1
+    worker
+    same "$(sql -c "SELECT reason||':'||(detail->>'last_observed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" hypercore_observing:2
+    feed_canary 1 3 3 3
     same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" regression_review
+    worker
     worker
     worker
     worker
     same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" rolled_back
     same "$(sql -c "SELECT detail->'before'=index_steward.hypercore_settings(target) FROM index_steward.jobs WHERE id=$auto_job")" t
+    same "$(sql -c "SELECT count(*) FROM timescaledb_information.chunk_columnstore_settings
+        WHERE hypertable='public.auto_events'::regclass AND index::text LIKE '%bloom%'")" 0
     grep -q 'hypercore_rollback_automatic' "$tmp/server.log"
 else
     feed_canary 4 .1 .1 .1
     worker
-    same "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" done:1
+    for n in 2 3; do
+        same "$(sql -c "SELECT reason||':'||(detail->>'last_observed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" "hypercore_observing:$n"
+        feed_canary 1 .5 .5 .5
+        worker
+    done
+    same "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" done:3
+    same "$(sql -c "SELECT count(*) FROM index_steward.hypercore_batch_verification WHERE job_id=$auto_job")" 3
     [[ $(sql -c "EXPLAIN (ANALYZE) $auto_point") == *bloom1_contains* ]]
     [[ $(sql -c "EXPLAIN (ANALYZE) $auto_range") == *_ts_meta_v2_max_reading* ]]
 fi

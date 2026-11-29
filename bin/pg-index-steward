@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.35.0'
+VERSION = '3.36.0'
 
 
 class DatabaseError(RuntimeError):
@@ -1865,15 +1865,23 @@ def hypercore_rebuild(db, job, cfg, budget, policy):
             detail=jsonb_set(detail-ARRAY['active_chunk','active_chunk_bytes'],'{{completed_chunks}}',
                              (detail->'completed_chunks')||to_jsonb({chunk['oid']}::oid))
             WHERE id={job['id']}""")
-        if not rollback and not detail.get('completed_chunks') and detail.get('baseline'):
-            db.execute(f"""INSERT INTO {SCHEMA}.verdicts(job_id,index_oid,index_fingerprint,baseline,indexed_at)
-                VALUES ({job['id']},{parent},'hypercore',{json_value(detail['baseline'])},clock_timestamp())
-                ON CONFLICT(job_id) DO NOTHING""")
-            db.execute(f"""UPDATE {SCHEMA}.jobs SET reason='hypercore_observing',next_attempt_at='infinity',
-                detail=detail||jsonb_build_object('canary_bytes_before',{chunk['storage_bytes']}::bigint,'canary_bytes_after',
-                    (SELECT pg_total_relation_size(s.compress_relid)
-                     FROM _timescaledb_catalog.compression_settings s WHERE s.relid={chunk['oid']}))
+        completed_count = len(detail.get('completed_chunks', [])) + 1
+        if not rollback and detail.get('baseline'):
+            previous_batch_chunks = detail.get('last_observed_chunks', 1 if completed_count > 1 else 0)
+            pending_chunks = completed_count - previous_batch_chunks
+            before_bytes = chunk['storage_bytes']
+            after_bytes = db.one(f"""SELECT pg_total_relation_size(s.compress_relid) AS bytes
+                     FROM _timescaledb_catalog.compression_settings s WHERE s.relid={chunk['oid']}""")['bytes']
+            if pending_chunks > 1:
+                before_bytes += detail.get('batch_bytes_before', 0)
+                after_bytes += detail.get('batch_bytes_after', 0)
+            db.execute(f"""UPDATE {SCHEMA}.jobs SET detail=detail||jsonb_build_object(
+                'batch_bytes_before',{before_bytes}::bigint,'batch_bytes_after',{after_bytes}::bigint)
                 WHERE id={job['id']}""")
+            remaining = db.one(f"""SELECT EXISTS(SELECT FROM timescaledb_information.chunk_columnstore_settings v
+                WHERE v.hypertable={parent} AND ({mismatch})) AS remaining""")['remaining']
+            if completed_count == 1 or pending_chunks >= policy['hypercore_batch_chunks'] or not remaining:
+                start_hypercore_observation(db, job, parent, completed_count, before_bytes, after_bytes)
         db.execute('COMMIT')
         event(db, 'step_completed', job, 'hypercore_chunk_complete')
     except DatabaseError as error:
@@ -1883,6 +1891,18 @@ def hypercore_rebuild(db, job, cfg, budget, policy):
         else:
             update_job(db, job, 'failed', 'Columnstore chunk rebuild requires review', error.sqlstate)
     return True
+
+
+def start_hypercore_observation(db, job, parent, completed_count, before_bytes, after_bytes):
+    detail = job['detail']
+    db.execute(f"""INSERT INTO {SCHEMA}.verdicts(job_id,index_oid,index_fingerprint,baseline,indexed_at)
+        VALUES ({job['id']},{parent},'hypercore',{json_value(detail['baseline'])},clock_timestamp())
+        ON CONFLICT(job_id) DO UPDATE SET indexed_at=excluded.indexed_at,
+            observations='[]'::jsonb,comparison='{{}}'::jsonb,state='observing',updated_at=clock_timestamp()""")
+    db.execute(f"""UPDATE {SCHEMA}.jobs SET reason='hypercore_observing',next_attempt_at='infinity',
+        detail=detail||jsonb_build_object('canary_bytes_before',{before_bytes}::bigint,
+            'canary_bytes_after',{after_bytes}::bigint,'last_observed_chunks',{completed_count},
+            'automatic_rollback_eligible',false) WHERE id={job['id']}""")
 
 
 def hypercore_configure(db, job, cfg, policy):
@@ -2222,6 +2242,12 @@ def measure(db, deltas, policy):
                     'canary_space_over_budget',{literal(over_space)})
              FROM recorded WHERE j.id=recorded.job_id""")
             if state != 'observing':
+                batch_count = detail.get('last_observed_chunks', len(detail.get('completed_chunks', [])))
+                db.execute(f"""INSERT INTO {SCHEMA}.hypercore_batch_verification
+                    (job_id,completed_chunks,state,before_bytes,after_bytes,comparison)
+                    VALUES ({row['job_id']},{batch_count},{literal(state)},
+                        {literal(bytes_before)},{literal(bytes_after)},{json_value(comparison)})
+                    ON CONFLICT (job_id,completed_chunks) DO NOTHING""")
                 event(db, 'verdict', {'id': row['job_id'], 'action': 'create'}, state)
             continue
         db.execute(f"""UPDATE {SCHEMA}.verdicts SET observations={json_value(history[-300:])},
