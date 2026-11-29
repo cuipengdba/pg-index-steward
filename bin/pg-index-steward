@@ -32,7 +32,8 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '4.1.0'
+MAX_DDL_TIMEOUT_SECONDS = 43200
+VERSION = '4.2.0'
 
 
 class DatabaseError(RuntimeError):
@@ -886,8 +887,11 @@ def recheck_blockers(db, cfg, policy):
     jobs = db.rows(f"""SELECT * FROM {SCHEMA}.jobs WHERE state='queued'
         AND reason IN ('55P03','long_transaction','replication_lag','disk_headroom',
                        'hypercore_catalog_changed','hypercore_worker_interrupted',
-                       'timescale_wal_headroom','timescale_retained_wal')
+                       'timescale_wal_headroom','timescale_retained_wal','timescale_budget_policy')
         AND next_attempt_at>clock_timestamp() AND NOT (detail @> '{{"advisory":true}}'::jsonb)
+        AND (reason<>'timescale_budget_policy' OR (detail @> '{{"timescale":true}}'
+              AND detail->'build_estimate'->>'policy_basis'
+                  IS DISTINCT FROM {literal(timescale_budget_basis(cfg, policy))}))
         AND coalesce(blocker_checked_at,updated_at)<clock_timestamp()-interval '1 second'
         ORDER BY coalesce(blocker_checked_at,updated_at),id LIMIT 50""")
     free_bytes = None
@@ -939,6 +943,10 @@ def recheck_blockers(db, cfg, policy):
                 )) AS ready""")['ready']
         elif reason in resource_reasons and check_hypertable:
             ready = blocker is None
+        elif reason == 'timescale_budget_policy':
+            # Policy inputs changed. The normal dispatcher reruns the current
+            # size, history, window, disk, WAL and replica checks before DDL.
+            ready = bool(job['detail'].get('timescale'))
         elif reason == 'disk_headroom' and not job['detail'].get('partition'):
             inventory = timescale_inventory(db, job) if job['detail'].get('timescale') and timescale_supported(db) else None
             bytes_needed = job['detail'].get('active_chunk_bytes') or (inventory['bytes'] if inventory else db.one(f"""SELECT coalesce((SELECT
@@ -1633,6 +1641,18 @@ def timescale_reconcile(db, job, index, policy, cfg):
     return True
 
 
+def timescale_budget_basis(cfg, policy):
+    return ':'.join(map(str, (cfg['maintenance_window'], policy['ddl_timeout_seconds'],
+                              policy['timescale_build_mib_per_second'])))
+
+
+def timescale_retry_budget(budget, capacity):
+    exhausted = budget + 5 >= capacity
+    if exhausted:
+        return min(MAX_DDL_TIMEOUT_SECONDS + 5, budget + 6), True
+    return min(capacity, budget * 2 + 5), False
+
+
 def timescale_build_budget(db, job, target, cfg, policy):
     rate = policy['timescale_build_mib_per_second'] * MIB
     history = db.one(f"""SELECT percentile_cont(0.75) WITHIN GROUP (ORDER BY elapsed_seconds *
@@ -1642,7 +1662,7 @@ def timescale_build_budget(db, job, target, cfg, policy):
             AND bytes BETWEEN {target['bytes']//4} AND {target['bytes']*4}
             AND chunks BETWEEN {target['chunks']//4} AND {target['chunks']*4}
             AND finished_at>now()-interval '90 days' ORDER BY finished_at DESC LIMIT 12) h""")['seconds']
-    estimate = (math.ceil(history * 1.5) + 5 if history is not None else
+    estimate = (math.ceil(history * 1.5 + target['largest_chunk'] / rate) + 5 if history is not None else
                 math.ceil((target['bytes'] + target['largest_chunk']) / rate) + math.ceil(target['chunks'] / 4) + 5)
     estimate = max(MIN_DDL_WINDOW_SECONDS, estimate)
     previous = job['detail'].get('build_estimate') or {}
@@ -1651,6 +1671,7 @@ def timescale_build_budget(db, job, target, cfg, policy):
     capacity = min(policy['ddl_timeout_seconds'] + 5, window_capacity(cfg['maintenance_window']))
     job['detail']['build_estimate'] = {'seconds': need, 'capacity_seconds': capacity, 'bytes': target['bytes'],
                                       'largest_chunk': target['largest_chunk'],
+                                      'policy_basis': timescale_budget_basis(cfg, policy),
                                       'source': 'history' if history is not None else 'size'}
     db.execute(f"UPDATE {SCHEMA}.jobs SET detail=jsonb_set(detail,'{{build_estimate}}',"
                f"{json_value(job['detail']['build_estimate'])}),"
@@ -1773,12 +1794,15 @@ def timescale_create(db, job, cfg, policy):
             record_interrupted_timescale_build(db, job)
             if error.sqlstate == '57014' and time.monotonic() - started >= budget - 1:
                 capacity = min(policy['ddl_timeout_seconds'] + 5, window_capacity(cfg['maintenance_window']))
+                # If only this window's remainder was exhausted, the next full
+                # window remains eligible even when twice the last budget would not fit.
+                required, exhausted = timescale_retry_budget(budget, capacity)
                 db.execute(f"UPDATE {SCHEMA}.jobs SET required_seconds=greatest(required_seconds,"
-                           f"{min(14405, budget * 2 + 5)}),budget_timeouts=budget_timeouts+1 WHERE id={job['id']}")
-                if budget + 5 >= capacity:
+                           f"{required}),budget_timeouts=budget_timeouts+1 WHERE id={job['id']}")
+                if exhausted:
                     defer_job(db, job, 'timescale_budget_policy', policy, attempted=True)
                     return True
-                reserve_next_window(db, job, cfg, 'build', min(capacity, budget * 2 + 5))
+                reserve_next_window(db, job, cfg, 'build', required)
                 return True
             defer_job(db, job, error.sqlstate, policy, attempted=True)
         else:

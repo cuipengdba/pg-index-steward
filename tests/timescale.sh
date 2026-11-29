@@ -128,9 +128,11 @@ worker
 same "$(sql -c "SELECT reason FROM index_steward.jobs WHERE detail->>'table'='metrics' AND detail->'keys'='[\"payload\"]'")" timescale_budget_policy
 same "$(sql -c "SELECT state FROM index_steward.jobs WHERE detail->'keys'='[\"recorded_at\",\"device_id\"]'")" done
 same "$(sql -c "SELECT detail->'build_estimate'->>'source' FROM index_steward.jobs WHERE detail->'keys'='[\"recorded_at\",\"device_id\"]'")" history
-sql -c "UPDATE index_steward.policy SET ddl_timeout_seconds=1800; UPDATE index_steward.jobs SET next_attempt_at=now() WHERE reason='timescale_budget_policy';"
+sql -c "UPDATE index_steward.policy SET ddl_timeout_seconds=1800;"
+sleep 1.1
 worker
 same "$(sql -c "SELECT state FROM index_steward.jobs WHERE detail->>'table'='metrics' AND detail->'keys'='[\"payload\"]'")" done
+grep -q '"event":"blocker_cleared".*"reason":"timescale_budget_policy"' "$tmp/server.log"
 
 sql <<'SQL'
 CREATE TABLE public.compressed_metrics(ts timestamptz NOT NULL, device int, val int);

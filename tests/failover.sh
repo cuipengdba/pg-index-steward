@@ -83,7 +83,7 @@ max_wal_size = '8GB'
 wal_compression = on
 autovacuum = off
 max_locks_per_transaction = 512
-pg_index_steward.maintenance_window = '$(date -u -d '1 hour ago' +%H:%M)-$(date -u -d '2 hours ago' +%H:%M)'
+pg_index_steward.maintenance_window = '$(date -u -d '15 minutes ago' +%H:%M)-$(date -u -d '45 minutes ago' +%H:%M)'
 EOF
     if [[ $size == resource-smoke ]]; then
         printf "max_wal_size = '128MB'\nmin_wal_size = '32MB'\n" >> "$primary/postgresql.conf"
@@ -145,7 +145,12 @@ SQL
         bytes=$(sql -c "SELECT sum(pg_relation_size(c)) FROM show_chunks('public.events') c")
         ((bytes >= minimum_gib * 1024 * 1024 * 1024))
         check "$(sql -c "SELECT count(*) FROM show_chunks('public.events')")" "$chunks"
-        sql -c "UPDATE index_steward.policy SET timescale_build_mib_per_second=128,ddl_timeout_seconds=14400"
+        if [[ $size == resource500 ]]; then
+            # The estimate must leave headroom for storage and per-chunk work.
+            sql -c "UPDATE index_steward.policy SET timescale_build_mib_per_second=16,ddl_timeout_seconds=43200"
+        else
+            sql -c "UPDATE index_steward.policy SET timescale_build_mib_per_second=128,ddl_timeout_seconds=14400"
+        fi
         if [[ $size == resource-smoke ]]; then
             # The data guard must trigger while both servers can still allocate WAL.
             sql -c "UPDATE index_steward.policy SET min_free_bytes=125829120,
@@ -328,7 +333,7 @@ EOF
             check "$locked" locked
             cycle > "$tmp/interrupted-worker.log" 2>&1 &
             worker_pid=$!
-            deadline=$((SECONDS+14400))
+            deadline=$((SECONDS+43200))
             victim=''
             while ((SECONDS < deadline)) && kill -0 "$worker_pid" 2>/dev/null; do
                 victim=$(sql -c "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l USING(pid)
@@ -366,7 +371,9 @@ EOF
             check "$(sql -c 'SELECT pg_is_in_recovery()')" f
             validation_log="$tmp/standby.log"
         fi
-        deadline=$((SECONDS+1800))
+        recover_wait=1800
+        if [[ $size == resource500 ]]; then recover_wait=$((43200+1800)); fi
+        deadline=$((SECONDS+recover_wait))
         while ((SECONDS < deadline)); do
             cycle
             state=$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$job")

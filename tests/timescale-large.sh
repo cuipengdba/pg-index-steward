@@ -3,6 +3,16 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cfg=${1:?Path to an isolated PostgreSQL pg_config}
 size=${2:-smoke}
+python3 - "$root/bin/pg-index-steward" <<'PY'
+import runpy
+import sys
+
+retry = runpy.run_path(sys.argv[1])['timescale_retry_budget']
+assert retry(3600, 14405) == (7205, False)
+assert retry(10000, 14405) == (14405, False)
+assert retry(14400, 14405) == (14406, True)
+assert retry(43200, 43205) == (43205, True)
+PY
 bin=$("$cfg" --bindir)
 lib=$("$cfg" --libdir)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/pgis-large.XXXXXX")

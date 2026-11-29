@@ -91,7 +91,7 @@ pg_index_steward.auto_drop_managed = on
 
 `policy.timescale_discovery` 默认为 `advice`，从现有查询统计和列统计生成候选。调用 `queue_timescale_index(regclass,name[])` 批准对应候选。三参数版本接受 `btree` 和单列 `brin`。设置 `execute` 后，满足策略的候选可自动执行。`off` 停止发现。范围列与物理顺序高度相关、块足够大且已有 B-tree 不覆盖该列时，执行器才会推荐 BRIN。
 
-`policy.timescale_build_mib_per_second` 用于按数据量估算初始构建时间。`detail.build_estimate` 和 `detail.build_elapsed_seconds` 可用于调整估算。超出窗口或配置上限时，任务记录 `timescale_budget_policy` 并保留重试资格。
+`policy.timescale_build_mib_per_second` 用于按数据量估算初始构建时间。`detail.build_estimate` 和 `detail.build_elapsed_seconds` 可用于调整估算。单次 DDL 预算默认 30 分钟，可在维护窗口内配置至 12 小时。超出窗口或预算上限时，任务记录 `timescale_budget_policy` 并保留重试资格。窗口、预算上限或估算速率变更后，执行器提前复查原任务。
 
 清理已核对归属的无效索引时，首次语句预算为 15 秒。超时后保留原任务并逐次增加预算，最高受 `ddl_timeout_seconds` 和当前维护窗口剩余时间约束。清理过程中可能持有与写入冲突的锁，锁等待仍受 PostgreSQL 执行器的 2 秒限制。
 
