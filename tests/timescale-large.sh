@@ -109,6 +109,10 @@ interrupt_at() {
     sleep .1
     done
     [[ $victim =~ ^[0-9]+$ ]]
+    if [[ $(sql -c "SELECT to_regprocedure('index_steward.timescale_job_progress(bigint)') IS NOT NULL") == t ]]; then
+        same "$(sql -c "SELECT state||':'||wait_event_type||':'||committed_chunks||':'||coverage_source
+            FROM index_steward.timescale_job_progress($interrupted)")" "running:Lock:$position:live_catalog"
+    fi
     same "$(sql -c "SELECT pg_terminate_backend($victim)")" t
     wait "$worker_pid" || true
     same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=$interrupted")" running
@@ -121,7 +125,7 @@ interrupt_at() {
     printf '%s\n' 'ROLLBACK;' '\q' >&"$lock_input"
     wait "$lock_pid"
     if [[ $restart == restart ]]; then
-    "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
+        "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -m fast -w restart >/dev/null
     fi
     if [[ $size == smoke && $position == 0 && ${PGIS_TEST_INTERRUPTION_PHASES:-first} == all ]]; then
         sql <<'SQL'
@@ -147,6 +151,11 @@ SQL
         if ((retry > 0)); then sleep "$retry"; fi
     done
     same "$(sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE id=$interrupted")" done:128
+    if [[ $(sql -c "SELECT to_regprocedure('index_steward.timescale_job_progress(bigint)') IS NOT NULL") == t ]]; then
+        same "$(sql -c "SELECT state||':'||committed_chunks||':'||coverage_source
+            FROM index_steward.timescale_job_progress($interrupted)")" "done:128:last_verified"
+        grep -q "\"job_id\":$interrupted,\"event\":\"timescale_build_interrupted\".*committed_chunks=$position/128" "$tmp/server.log"
+    fi
     if [[ $size == smoke && $position == 0 && ${PGIS_TEST_INTERRUPTION_PHASES:-first} == all ]]; then
         grep -q 'timescale_cleanup_timeout' "$tmp/server.log"
         same "$(sql -c "SELECT (detail->>'cleanup_budget_seconds')::int>=30 FROM index_steward.jobs WHERE id=$interrupted")" t

@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.30.0'
+VERSION = '3.31.0'
 
 
 class DatabaseError(RuntimeError):
@@ -698,8 +698,12 @@ def event(db, name, job=None, reason=None, retry_at=None):
 
 
 def update_job(db, job, state, message, reason=None):
+    tracks_execution = state == 'running' and job['action'] == 'create' and job['detail'].get('timescale', False)
+    execution_pid = 'pg_backend_pid()' if tracks_execution else 'NULL'
+    execution_start = '(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())' if tracks_execution else 'NULL'
     db.execute(f"""WITH changed AS (UPDATE {SCHEMA}.jobs SET state={literal(state)},message={literal(message)},
                    reason={literal(reason)},
+                   execution_pid={execution_pid},execution_backend_start={execution_start},
                    attempts=attempts+CASE WHEN {literal(state)}='running' THEN 1 ELSE 0 END,
                    retry_streak=retry_streak+CASE WHEN {literal(state)}='running' THEN 1 ELSE 0 END,
                    blocked_since=CASE WHEN {literal(state)} IN ('queued','running') THEN blocked_since END,
@@ -720,6 +724,7 @@ def defer_job(db, job, reason, policy, attempted=False):
     delay = min(ceiling, base * (2 ** min(streak, 5)))
     rows = db.execute(f"""WITH deferred AS (UPDATE {SCHEMA}.jobs SET state='queued',
                    message={literal(reason)},reason={literal(reason)},
+                   execution_pid=NULL,execution_backend_start=NULL,
                    blocker_checks=CASE WHEN reason={literal(reason)} THEN blocker_checks+1 ELSE 1 END,
                    blocker_checked_at=clock_timestamp(),
                    blocked_since=coalesce(blocked_since,clock_timestamp()),updated_at=clock_timestamp(),
@@ -1280,6 +1285,21 @@ def record_timescale_progress(db, job, coverage):
     db.execute(f"UPDATE {SCHEMA}.jobs SET detail=jsonb_set(detail,'{{coverage}}',{json_value(coverage)}) WHERE id={job['id']}")
 
 
+def record_interrupted_timescale_build(db, job):
+    detail = job['detail']
+    if not detail.get('build_intent') or detail['build_intent'] != detail['index']:
+        return
+    try:
+        coverage = db.one(f"SELECT {SCHEMA}.timescale_build_snapshot({job['target']}::oid,"
+                          f"{literal(detail['build_intent'])}) AS coverage")['coverage']
+        record_timescale_progress(db, job, coverage)
+    except DatabaseError as error:
+        event(db, 'timescale_progress_unavailable', job, error.sqlstate)
+        return
+    reason = f"committed_chunks={coverage['indexed']}/{coverage['chunks']}"
+    event(db, 'timescale_build_interrupted', job, reason)
+
+
 def finish_timescale_build(db, job, index):
     marker = {key: index[key] for key in ('oid', 'fingerprint')}
     db.execute(f"UPDATE {SCHEMA}.jobs SET detail=jsonb_set(detail,'{{owned_index}}',{json_value(marker)}) WHERE id={job['id']}")
@@ -1464,6 +1484,7 @@ def timescale_create(db, job, cfg, policy):
     detail['index'] = detail['build_intent'] = 'pgist_' + secrets.token_hex(10)
     detail['definition_cleanup'] = timescale_mode(db) == 'definition'
     detail['build_epoch'] = policy['primary_epoch']
+    detail.pop('coverage', None)
     db.execute(f"UPDATE {SCHEMA}.jobs SET detail={json_value(detail)} WHERE id={job['id']}")
     update_job(db, job, 'running', 'Building hypertable index in chunk transactions', 'timescale_create')
     try:
@@ -1485,6 +1506,7 @@ def timescale_create(db, job, cfg, policy):
             finish_timescale_build(db, job, index)
     except DatabaseError as error:
         if retryable(error):
+            record_interrupted_timescale_build(db, job)
             if error.sqlstate == '57014' and time.monotonic() - started >= budget - 1:
                 capacity = min(policy['ddl_timeout_seconds'] + 5, window_capacity(cfg['maintenance_window']))
                 db.execute(f"UPDATE {SCHEMA}.jobs SET required_seconds=greatest(required_seconds,"
@@ -2210,8 +2232,11 @@ def recover_jobs(db, policy):
             if idx and not detail.get('interrupted_root') and detail.get('build_intent') == detail['index']:
                 marker = {key: idx[key] for key in ('oid', 'fingerprint')}
                 db.execute(f"UPDATE {SCHEMA}.jobs SET detail=jsonb_set(detail,'{{interrupted_root}}',{json_value(marker)}) WHERE id={job['id']}")
+            if job['reason'] == 'timescale_create':
+                record_interrupted_timescale_build(db, job)
             db.execute(f"""UPDATE {SCHEMA}.jobs SET state='queued',reason='timescale_worker_interrupted',
                 message='Reconciling the interrupted build',next_attempt_at=clock_timestamp(),
+                execution_pid=NULL,execution_backend_start=NULL,
                 updated_at=clock_timestamp() WHERE id={job['id']}""")
             event(db, 'recovery_queued', job, 'timescale_worker_interrupted')
             continue
@@ -2394,6 +2419,7 @@ def main():
     output.add_argument('--metrics', action='store_true')
     output.add_argument('--alerts', action='store_true')
     output.add_argument('--queue', action='store_true')
+    output.add_argument('--progress', type=int, metavar='JOB_ID', help='Show hypertable index build progress')
     output.add_argument('--report', action='store_true')
     parser.add_argument('--days', type=int, default=30, help='Lookback for the maintenance report (1–365)')
     parser.add_argument('--after-id', type=int, default=0, help='Start the queue page after this job ID')
@@ -2403,7 +2429,9 @@ def main():
         parser.error('Invalid queue pagination')
     if not 1 <= args.days <= 365:
         parser.error('--days must be between 1 and 365')
-    if args.status or args.metrics or args.alerts or args.queue or args.report:
+    if args.progress is not None and not 1 <= args.progress < 2**63:
+        parser.error('Invalid job ID')
+    if args.status or args.metrics or args.alerts or args.queue or args.report or args.progress is not None:
         if args.service and args.conninfo:
             parser.error('--service and --conninfo are mutually exclusive')
         aggregate = []
@@ -2420,6 +2448,9 @@ def main():
                 elif args.queue:
                     key = 'queue'
                     rows = db.rows(f'SELECT * FROM {SCHEMA}.queue_status({args.after_id},{args.page_size}) ORDER BY id')
+                elif args.progress is not None:
+                    key = 'progress'
+                    rows = db.rows(f'SELECT * FROM {SCHEMA}.timescale_job_progress({args.progress})')
                 elif args.report:
                     key = 'report'
                     rows = db.one(f"""SELECT {SCHEMA}.maintenance_report({args.days}) ||
@@ -2438,7 +2469,7 @@ def main():
             print(json.dumps(aggregate, indent=2, ensure_ascii=False))
         return 0
     if args.service:
-        parser.error('--service requires --status, --metrics, --alerts, --queue, or --report')
+        parser.error('--service requires --status, --metrics, --alerts, --queue, --progress, or --report')
     if not args.once and args.interval < 60:
         parser.error('--interval must be at least 60 seconds')
     while True:

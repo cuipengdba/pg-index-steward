@@ -123,6 +123,8 @@ PG16–18 与 TimescaleDB 2.32.1 支持以下列存变更。DBA 先设置超表�
 
 `SELECT * FROM index_steward.timeseries_stalls();` 可读取长期受阻任务的空间需求、最大块、窗口容量与索引归属证据。锁、磁盘和回放条件恢复后沿用原任务 ID。索引归属无法确认时保留索引，等待 DBA 核对。
 
+`pg-index-steward --progress JOB_ID` 或 `index_steward.timescale_job_progress(bigint)` 可查看超表建索引阶段、锁等待、已提交块数、维护窗口剩余秒数和下次尝试时间。`coverage_source` 表示块数来自实时目录或最近一次核对。DBA 可单独授予该查询函数的执行权限和 `index_steward` 的 schema 使用权限。
+
 HypoPG 1.4.5 的源码随插件编译进 `pg_index_steward.so`。`index_steward.policy.use_hypopg` 默认开启。对部分普通表候选，在执行器连接内以生成的等值模板比较普通 `EXPLAIN` 计划。`detail.plan_evidence` 包含优化器成本与是否使用候选索引。该结果用于理解候选，真实业务效果以建成后的自然流量衡量。
 
 DBA 可在 `index_steward.plan_samples` 登记有代表性的单条 `SELECT` 和绑定值，分别比较通用计划与定制计划，并查看虚拟索引估算体积。仅登记受信任的查询与参数。`index_steward.index_portfolio` 展示候选覆盖的查询数、表写入量及覆盖索引和部分索引建议。`index_steward.relation_hotspots` 按表和查询形态归组规划、执行、I/O 统计和活动会话等待采样。使用外部延迟监控时，可向 `index_steward.latency_samples` 写入按 query ID 聚合的 P95 与样本量。
