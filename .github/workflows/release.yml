@@ -48,6 +48,7 @@ jobs:
           bash tests/integration.sh "$pgconfig"
           bash tests/recovery.sh "$pgconfig"
           bash tests/failover.sh "$pgconfig"
+          bash tests/cluster.sh "$pgconfig"
       - uses: actions/upload-artifact@v4
         with:
           name: binary-${{ matrix.platform.arch }}-pg${{ matrix.pg }}

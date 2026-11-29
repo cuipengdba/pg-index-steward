@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+from contextlib import nullcontext
 import datetime as dt
 import fcntl
 import hashlib
@@ -31,7 +32,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.38.0'
+VERSION = '3.39.0'
 
 
 class DatabaseError(RuntimeError):
@@ -69,6 +70,7 @@ def relation(schema, name):
 class Database:
     def __init__(self, library, conninfo):
         self.library = library
+        self.cluster_budget = None
         self.lib = ctypes.CDLL(str(library))
         signatures = {
             'PQconnectdb': (ctypes.c_void_p, (ctypes.c_char_p,)),
@@ -842,6 +844,8 @@ def event(db, name, job=None, reason=None, retry_at=None):
 
 
 def update_job(db, job, state, message, reason=None):
+    if state == 'running' and db.cluster_budget:
+        db.cluster_budget.claim(db)
     tracks_execution = state == 'running' and job['action'] == 'create' and job['detail'].get('timescale', False)
     execution_pid = 'pg_backend_pid()' if tracks_execution else 'NULL'
     execution_start = '(SELECT backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid())' if tracks_execution else 'NULL'
@@ -1007,6 +1011,8 @@ def retryable(error):
 
 
 def ddl_budget(db, policy, job, stage=None):
+    if db.cluster_budget and db.cluster_budget.blocker(db):
+        return 0
     cfg = settings(db)
     current = db.one(f"SELECT * FROM {SCHEMA}.policy WHERE singleton")
     seconds = seconds_remaining(cfg['maintenance_window'], cfg['local_time'])
@@ -1059,10 +1065,12 @@ def repair_build_residue(db, job, index, cfg, policy):
     if not ddl_budget(db, policy, job):
         return False
     detail = job['detail']
+    update_job(db, job, 'running', 'Removing an invalid concurrent index', 'native_cleanup')
     try:
         db.execute("SET statement_timeout='15s'")
         db.execute(f"DROP INDEX CONCURRENTLY {relation(detail['schema'],detail['index'])}")
         db.execute(f"UPDATE {SCHEMA}.jobs SET pending_cleanup=NULL,next_attempt_at='-infinity' WHERE id={job['id']}")
+        update_job(db, job, 'queued', 'Waiting to rebuild the index', 'native_cleanup_complete')
         event(db, 'cleanup_completed', job, 'owned_invalid_index')
         return True
     except DatabaseError as error:
@@ -2498,6 +2506,12 @@ def recover_jobs(db, policy):
             continue
         if job['action'] == 'create':
             idx = fetch_index(db, detail['schema'], detail['index'], job['target'])
+            if job['reason'] == 'native_cleanup' and (not idx or (not idx['valid'] and job['pending_cleanup'] ==
+                   {key: idx[key] for key in ('oid', 'fingerprint')})):
+                db.execute(f"UPDATE {SCHEMA}.jobs SET state='queued',next_attempt_at='-infinity',"
+                           f"pending_cleanup={'pending_cleanup' if idx else 'NULL'} WHERE id={job['id']}")
+                event(db, 'recovery_queued', job, 'native_cleanup_interrupted')
+                continue
             if idx is None:
                 defer_job(db, job, 'interrupted_before_create', policy)
                 continue
@@ -2517,7 +2531,157 @@ def recover_jobs(db, policy):
         update_job(db, job, 'failed', 'DDL interrupted; inspect object before retry', 'interrupted_catalog_review')
 
 
-def run_cycle(db, cfg, allow_ddl):
+class ClusterBudget:
+    """Serialize and persist aggregate DDL claims under the existing PGDATA lock."""
+
+    def __init__(self, datadir, identity, args):
+        self.datadir = datadir
+        self.path = datadir / '.pg-index-steward-cluster.json'
+        self.args = args
+        self.cycle_claims = 0
+        self.last_blocker = None
+        self.day = dt.datetime.fromtimestamp(identity['epoch'], dt.timezone.utc).date().isoformat()
+        self.state = (json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists()
+                      else dict(cluster=identity['cluster'], day=self.day, claims=0, last_service=None))
+        if self.state['cluster'] != identity['cluster'] or self.state['day'] > self.day:
+            raise DatabaseError('Invalid persisted cluster identity or UTC budget day', '55000')
+        if self.state['day'] < self.day:
+            self.state.update(day=self.day, claims=0)
+        self.persist()
+
+    def persist(self):
+        scratch = self.path.with_suffix('.tmp')
+        with scratch.open('w', encoding='utf-8') as handle:
+            json.dump(self.state, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(scratch, self.path)
+        fd = os.open(self.datadir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def blocker(self, db):
+        reason = self.check(db)
+        if reason and reason != self.last_blocker:
+            event(db, 'cluster_budget_waiting', reason=reason)
+        self.last_blocker = reason
+        return reason
+
+    def check(self, db):
+        today = db.one("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date::text AS day")['day']
+        if today < self.day:
+            return 'cluster_clock_reversed'
+        if today > self.day:
+            self.day = today
+            self.state.update(day=today, claims=0)
+            self.persist()
+        if self.cycle_claims >= self.args.cluster_steps:
+            return 'cluster_cycle_ddl_limit'
+        if self.state['claims'] >= self.args.cluster_daily_limit:
+            return 'cluster_daily_ddl_limit'
+        wal = self.datadir / 'pg_wal'
+        shared = self.datadir.stat().st_dev == wal.stat().st_dev
+        free = shutil.disk_usage(self.datadir).free
+        wal_free = free if shared else shutil.disk_usage(wal).free
+        if free < self.args.cluster_data_reserve_mib * MIB:
+            return 'cluster_data_headroom'
+        wal_min = self.args.cluster_wal_reserve_mib * MIB
+        if shared:
+            wal_min += self.args.cluster_data_reserve_mib * MIB
+        if wal_free < wal_min:
+            return 'cluster_wal_headroom'
+        limit = self.args.cluster_retained_wal_mib
+        if limit:
+            retained = db.one("""SELECT coalesce(pg_wal_lsn_diff(pg_current_wal_lsn(),min(restart_lsn)),0)::bigint AS bytes
+                FROM pg_replication_slots WHERE restart_lsn IS NOT NULL""")['bytes']
+            if retained > limit * MIB:
+                return 'cluster_retained_wal'
+        return None
+
+    def claim(self, db):
+        if self.blocker(db):
+            raise DatabaseError('Cluster budget changed before the attempt', '53000')
+        self.cycle_claims += 1
+        self.state['claims'] += 1
+        self.state['last_service'] = db.cluster_service
+        self.persist()
+
+
+def cluster_identity(db):
+    return db.one("""SELECT system_identifier::text AS cluster,current_setting('data_directory') AS data_directory,
+        (SELECT oid FROM pg_database WHERE datname=current_database()) AS database_oid,
+        extract(epoch FROM clock_timestamp())::float8 AS epoch,pg_is_in_recovery() AS recovery,
+        inet_client_addr() IS NULL AS local_socket
+        FROM pg_control_system()""")
+
+
+def run_cluster(args):
+    connections = {}
+    failed = False
+    try:
+        cluster = None
+        database_oids = set()
+        for service in dict.fromkeys(args.service):
+            db = None
+            try:
+                db = Database(args.libpq, f'service={service} connect_timeout=5')
+                identity = cluster_identity(db)
+                key = identity['cluster'], identity['data_directory']
+                if (identity['recovery'] or not identity['local_socket'] or (cluster and key != cluster)
+                        or identity['database_oid'] in database_oids):
+                    print(f'Invalid cluster service {service}; use distinct databases via the same primary Unix socket',
+                          file=sys.stderr)
+                    return False
+                cluster = key
+                database_oids.add(identity['database_oid'])
+                connections[service] = db, identity
+                db = None
+            except (DatabaseError, OSError) as exc:
+                failed = True
+                print(f'Cluster connection failed for {service} ({getattr(exc, "sqlstate", None) or type(exc).__name__})',
+                      file=sys.stderr)
+            finally:
+                if db:
+                    db.close()
+        if not connections:
+            return False
+        datadir = Path(cluster[1])
+        if not (datadir / 'PG_VERSION').is_file():
+            raise DatabaseError('Use cluster mode on the local PostgreSQL host', '55000')
+        with (datadir / '.pg-index-steward.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return not failed
+            first = next(iter(connections.values()))[1]
+            services = list(connections)
+            budget = None if args.observe_only else ClusterBudget(datadir, first, args)
+            last = budget.state['last_service'] if budget else None
+            if last in services:
+                start = services.index(last) + 1
+                services = services[start:] + services[:start]
+            for service in services:
+                db, _ = connections[service]
+                db.cluster_budget, db.cluster_service = budget, service
+                try:
+                    run_cycle(db, settings(db), not args.observe_only, cluster_lock=lock)
+                except (DatabaseError, OSError, ValueError) as exc:
+                    failed = True
+                    reason = getattr(exc, 'sqlstate', None) or type(exc).__name__
+                    try:
+                        event(db, 'cluster_database_failed', reason=reason)
+                    except DatabaseError:
+                        pass
+                    print(f'Cluster cycle failed for {service} ({reason})', file=sys.stderr)
+    finally:
+        for db, _ in connections.values():
+            db.close()
+    return not failed
+
+
+def run_cycle(db, cfg, allow_ddl, cluster_lock=None):
     if cfg['recovery'] or cfg['read_only']:
         return
     installed = db.one("SELECT extversion FROM pg_extension WHERE extname='pg_index_steward'")
@@ -2526,11 +2690,15 @@ def run_cycle(db, cfg, allow_ddl):
     datadir = Path(cfg['data_directory'])
     if not (datadir / 'PG_VERSION').is_file():
         raise DatabaseError('Use the runner on the PostgreSQL host with its data directory mounted')
-    with (datadir / '.pg-index-steward.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
+    with (nullcontext() if cluster_lock else (datadir / '.pg-index-steward.lock').open('a')) as lock:
+        if not cluster_lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            if allow_ddl and (datadir / '.pg-index-steward-cluster.json').exists():
+                event(db, 'cycle_waiting', reason='cluster_scheduler_required')
+                return
         qstats, info = extension_locations(db)
         policy = db.one(f"SELECT * FROM {SCHEMA}.policy WHERE singleton")
         if policy is None:
@@ -2596,8 +2764,11 @@ def run_cycle(db, cfg, allow_ddl):
                                 (reason='window_capacity') DESC NULLS LAST,
                                 action='create' DESC, COALESCE((detail->>'score')::float8, 0) DESC,id LIMIT 50""")
         completed_steps = 0
+        initial_claims = db.cluster_budget.cycle_claims if db.cluster_budget else 0
         for job in jobs:
             if completed_steps >= min(policy['ddl_per_cycle'], policy['daily_limit'] - used['jobs']):
+                return
+            if db.cluster_budget and (db.cluster_budget.cycle_claims > initial_claims or db.cluster_budget.blocker(db)):
                 return
             cfg = settings(db)
             remaining = seconds_remaining(cfg['maintenance_window'], cfg['local_time'])
@@ -2663,7 +2834,13 @@ def main():
     parser.add_argument('--interval', type=int, default=900)
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--observe-only', action='store_true')
-    parser.add_argument('--service', action='append', help='libpq service name for read-only status or metrics; repeat for multiple instances')
+    parser.add_argument('--service', action='append', help='libpq service name; repeat for read-only output or cluster scheduling')
+    parser.add_argument('--cluster', action='store_true', help='Rotate across distinct service databases of a single local primary')
+    parser.add_argument('--cluster-steps', type=int, default=1, help='Maximum DDL attempts across all databases per sweep (1–10)')
+    parser.add_argument('--cluster-daily-limit', type=int, default=12, help='Maximum cluster DDL attempts per UTC day (1–100)')
+    parser.add_argument('--cluster-data-reserve-mib', type=int, default=1024)
+    parser.add_argument('--cluster-wal-reserve-mib', type=int, default=1024)
+    parser.add_argument('--cluster-retained-wal-mib', type=int, default=0, help='Block DDL above the slot WAL limit; 0 disables this check')
     output = parser.add_mutually_exclusive_group()
     output.add_argument('--status', action='store_true')
     output.add_argument('--metrics', action='store_true')
@@ -2677,6 +2854,13 @@ def main():
     parser.add_argument('--after-id', type=int, default=0, help='Start the queue page after this job ID')
     parser.add_argument('--page-size', type=int, default=50, help='Queue rows per database (1–500)')
     args = parser.parse_args()
+    if args.service and any(not re.fullmatch(r'[a-zA-Z0-9_.-]{1,63}', name) for name in args.service):
+        parser.error('Invalid libpq service name')
+    if args.cluster and (not args.service or args.conninfo or len(set(args.service)) > 32):
+        parser.error('--cluster requires 1–32 services and cannot be combined with --conninfo')
+    if not (1 <= args.cluster_steps <= 10 and 1 <= args.cluster_daily_limit <= 100
+            and min(args.cluster_data_reserve_mib, args.cluster_wal_reserve_mib, args.cluster_retained_wal_mib) >= 0):
+        parser.error('Invalid cluster budget')
     if args.after_id < 0 or not 1 <= args.page_size <= 500:
         parser.error('Invalid queue pagination')
     if not 1 <= args.days <= 365:
@@ -2687,12 +2871,12 @@ def main():
         parser.error('Invalid TimescaleDB target version')
     if (args.status or args.metrics or args.alerts or args.queue or args.report
             or args.progress is not None or args.timescale_preflight is not None):
+        if args.cluster:
+            parser.error('--cluster cannot be combined with a read-only output option')
         if args.service and args.conninfo:
             parser.error('--service and --conninfo are mutually exclusive')
         aggregate = []
         for position, service in enumerate(dict.fromkeys(args.service or [None])):
-            if service is not None and not re.fullmatch(r'[a-zA-Z0-9_.-]{1,63}', service):
-                parser.error('Invalid libpq service name')
             db = None
             try:
                 db = Database(args.libpq, f'service={service} connect_timeout=5' if service else args.conninfo)
@@ -2727,16 +2911,20 @@ def main():
         if not args.metrics:
             print(json.dumps(aggregate, indent=2, ensure_ascii=False))
         return 0
-    if args.service:
-        parser.error('--service requires a read-only output option')
+    if args.service and not args.cluster:
+        parser.error('--service requires --cluster or a read-only output option')
     if not args.once and args.interval < 60:
         parser.error('--interval must be at least 60 seconds')
     while True:
         db = None
         try:
-            db = Database(args.libpq, args.conninfo)
-            run_cycle(db, settings(db), not args.observe_only)
-        except (DatabaseError, OSError, ValueError) as exc:
+            if args.cluster:
+                if not run_cluster(args) and args.once:
+                    return 1
+            else:
+                db = Database(args.libpq, args.conninfo)
+                run_cycle(db, settings(db), not args.observe_only)
+        except (DatabaseError, OSError, ValueError, TypeError, KeyError) as exc:
             reason = getattr(exc, 'sqlstate', None) or type(exc).__name__
             if db:
                 try:
