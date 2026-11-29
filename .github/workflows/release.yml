@@ -121,6 +121,9 @@ jobs:
               PGIS_TEST_INTERRUPTION_PHASES=all bash tests/timescale-large.sh "$pgconfig"
               bash tests/failover.sh "$pgconfig" scale
               PGIS_TEST_CLUSTER_TIMESCALE=1 bash tests/cluster.sh "$pgconfig"
+              PGIS_HYPERCORE_ROWS=100000 PGIS_HYPERCORE_CHUNKS=8 PGIS_HYPERCORE_COLUMN_CHUNKS=6 \
+                PGIS_HYPERCORE_TRIALS=2 PGIS_TEST_DISK_FLOOR_BYTES=1073741824 \
+                bash tests/hypercore-large.sh "$pgconfig" "$RUNNER_TEMP" "$RUNNER_TEMP/hypercore-large-smoke.json"
               PGIS_HYPERCORE_ROWS=1000000 PGIS_HYPERCORE_REPORT="$RUNNER_TEMP/hypercore.json" bash tests/hypercore.sh "$pgconfig"
             fi
           fi
@@ -128,7 +131,9 @@ jobs:
         if: startsWith(matrix.pair.pg, '18.')
         with:
           name: hypercore-${{ matrix.runner }}
-          path: ${{ runner.temp }}/hypercore.json
+          path: |
+            ${{ runner.temp }}/hypercore.json
+            ${{ runner.temp }}/hypercore-large-smoke.json
           if-no-files-found: error
 
   package:

@@ -3,6 +3,8 @@
 import concurrent.futures
 import hashlib
 import json
+import math
+import os
 import runpy
 import statistics
 import sys
@@ -17,13 +19,13 @@ QUERIES = {
 }
 
 
-def measure_query(connect, label, query, worker, cold):
+def measure_query(connect, label, query, worker, trials):
     db = connect()
     try:
         explanation = json.loads(db.execute('EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) ' + query)[0])[0]
         result = db.execute(f'SELECT coalesce(jsonb_agg(to_jsonb(r)), jsonb_build_array()) FROM ({query}) r')[0]
         durations = []
-        for _ in range(0 if cold else 20):
+        for _ in range(trials):
             started = time.perf_counter()
             db.execute(query)
             durations.append((time.perf_counter() - started) * 1000)
@@ -56,13 +58,19 @@ def main():
     runner, library, stage, output, mode = sys.argv[1:]
     cold = mode == 'cold'
     database = runpy.run_path(runner)['Database']
+    clients = int(os.environ.get('PGIS_HYPERCORE_CLIENTS', 4))
+    trials = int(os.environ.get('PGIS_HYPERCORE_TRIALS', 20))
+    if not 1 <= clients <= 8 or not 1 <= trials <= 200:
+        raise ValueError('Benchmark expects 1–8 clients and 1–200 trials per client')
 
     def connect():
-        return database(library, '')
+        db = database(library, '')
+        db.execute("SET statement_timeout='5min'")
+        return db
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        pending = [pool.submit(measure_query, connect, label, query, worker, cold)
-                   for label, query in QUERIES.items() for worker in range(1 if cold else 4)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1 if cold else clients) as pool:
+        pending = [pool.submit(measure_query, connect, label, query, worker, 0 if cold else trials)
+                   for label, query in QUERIES.items() for worker in range(1 if cold else clients)]
         samples = {label: {'durations': []} for label in QUERIES}
         for future in concurrent.futures.as_completed(pending):
             label, worker, digest, plan, durations = future.result()
@@ -76,7 +84,7 @@ def main():
     report = {'stage': stage, 'cache': 'post_restart_shared_buffers' if cold else 'warm', 'samples': samples}
     if not cold:
         for sample in samples.values():
-            sample['p95_ms'] = sorted(sample['durations'])[75]
+            sample['p95_ms'] = sorted(sample['durations'])[math.ceil(len(sample['durations']) * .95) - 1]
             sample['median_ms'] = statistics.median(sample['durations'])
         report['rolled_back_insert_p95_ms'] = write_sample(connect)
     with open(output, 'w', encoding='utf-8') as stream:
