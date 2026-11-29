@@ -13,8 +13,8 @@ PG Index Steward 根据 `pg_stat_statements` 的自然流量统计生成索引�
 从 [GitHub Releases](https://github.com/cuipengdba/pg-index-steward/releases) 下载本机架构的 `.tar.gz`。两个架构包各自包含 PG14、15、16、17、18、19 对应的动态库。Linux 预编译包面向 glibc 环境。自定义 PostgreSQL 二进制 ABI、不同 C 库或系统装载失败时，使用目标实例的 `pg_config` 源码编译。PG14 上游维护已结束。
 
 ```bash
-tar -xzf pg-index-steward-3.30.0-linux-x86_64.tar.gz
-cd pg-index-steward-3.30.0-linux-x86_64
+tar -xzf pg-index-steward-3.40.0-linux-x86_64.tar.gz
+cd pg-index-steward-3.40.0-linux-x86_64
 sudo ./install.sh \
   --pg-config /opt/pgsql/bin/pg_config \
   --data-dir /srv/pgsql/data \
@@ -31,7 +31,7 @@ CREATE EXTENSION IF NOT EXISTS pg_index_steward;
 SELECT * FROM index_steward.settings();
 ```
 
-升级已有实例时，先停止执行器并备份数据库和原安装包，再用新安装包的 `--files-only` 更新文件。安排重启 PostgreSQL 加载新动态库，在各目标数据库执行 `ALTER EXTENSION pg_index_steward UPDATE TO '3.30.0';`，核对配置与 `SELECT * FROM index_steward.status();` 后恢复执行器。执行器版本通过 `pg-index-steward --version` 查看，须与目标数据库中的扩展版本一致。升级 SQL 从 0.1.0 起逐级保留现有策略和队列。回退整个扩展版本时，使用升级前备份恢复扩展的数据库对象和原安装包。
+升级已有实例时，先停止执行器并备份数据库和原安装包，再用新安装包的 `--files-only` 更新文件。安排重启 PostgreSQL 加载新动态库，在各目标数据库执行 `ALTER EXTENSION pg_index_steward UPDATE TO '3.40.0';`，核对配置与 `SELECT * FROM index_steward.status();` 后恢复执行器。执行器版本通过 `pg-index-steward --version` 查看，须与目标数据库中的扩展版本一致。升级 SQL 从 0.1.0 起逐级保留现有策略和队列。回退整个扩展版本时，使用升级前备份恢复扩展的数据库对象和原安装包。
 
 未使用 systemd 时，可以由已有任务管理器执行以下命令，或去掉 `--once` 作为常驻进程。使用 libpq 原有的本机连接参数或认证文件指定目标。
 
@@ -39,6 +39,16 @@ SELECT * FROM index_steward.settings();
 PGDATABASE=clouddb PGHOST=/run/postgresql PGPORT=5432 \
   /opt/pgsql/bin/pg-index-steward --libpq /opt/pgsql/lib/libpq.so.5 --once
 ```
+
+同一实例维护多个数据库时，可在各库初始化扩展后，由单个执行器轮转。每个 libpq service 指向同一主库的本机 Unix socket 和不同数据库。切换前停用原独立执行器。
+
+```bash
+/opt/pgsql/bin/pg-index-steward --libpq /opt/pgsql/lib/libpq.so.5 \
+  --cluster --service app_a --service app_b --service app_c \
+  --cluster-steps 1 --cluster-daily-limit 12
+```
+
+每库最多获得一次 DDL 尝试后轮转。全实例每日配额以 UTC 日期记账，各库原有窗口和配额继续生效。执行器在 PGDATA 内保存配额和轮转位置，重启进程后继续记账。切主或以 `pg_basebackup` 还原后，由接管节点建立本地记账；HA 仍需先隔离旧主。数据盘和 WAL 盘缺省各保留 1024 MiB，通过 `--cluster-data-reserve-mib` 和 `--cluster-wal-reserve-mib` 配置。`--cluster-retained-wal-mib` 可限制复制槽保留 WAL。回到单库模式时，停止执行器后归档 PGDATA 内的 `.pg-index-steward-cluster.json`，再启动单库执行器。
 
 源码安装方式需要目标 PostgreSQL 的服务器头文件和 PGXS。
 
@@ -129,6 +139,8 @@ HypoPG 1.4.5 的源码随插件编译进 `pg_index_steward.so`。`index_steward.
 
 DBA 可在 `index_steward.plan_samples` 登记有代表性的单条 `SELECT` 和绑定值，分别比较通用计划与定制计划，并查看虚拟索引估算体积。仅登记受信任的查询与参数。`index_steward.index_portfolio` 展示候选覆盖的查询数、表写入量及覆盖索引和部分索引建议。`index_steward.relation_hotspots` 按表和查询形态归组规划、执行、I/O 统计和活动会话等待采样。使用外部延迟监控时，可向 `index_steward.latency_samples` 写入按 query ID 聚合的 P95 与样本量。
 
+将目标表加入 `policy.allowed_tables` 后可启用 `policy.auto_covering_indexes`。登记查询在通用计划和定制计划中都须使用虚拟覆盖索引产生 `Index Only Scan`，且预估成本至少下降 20%。并发实建前复核等价索引和写入速率，默认上限为每秒 100 行。实建后用自然流量验收；原索引满足其自身的清理条件且新索引判定为 `improved` 后，才解除替换保护。
+
 新索引用自然流量复核。`verdicts` 保留建前与建后的调用次数、总耗时和块指标，输出 `observing`、`improved`、`mixed` 或 `regression_review`。这些指标反映均值趋势。DBA 可调用 `index_steward.approve_rollback(job_id)` 将回退排入维护窗口。`policy.auto_rollback` 默认关闭，启用后也要求持续的耗时和读块回退证据，且仍走索引身份、依赖和复制检查。回退完成后暂停该库的自动队列。
 
 ## 清理规则
@@ -143,6 +155,8 @@ FROM index_steward.jobs WHERE action = 'drop' ORDER BY id DESC;
 ```
 
 清理前保存重建语句。恢复时根据保存的定义重建索引。执行器中断后核对目录状态，安全时继续，存在无效或归属不明确的对象时标记待处理。
+
+普通表索引在主库或已验证副本观测到重复使用时，清理至少等到最近使用时间加上历史最长观测间隔的 1.5 倍，最长额外保护 730 天。只有一次使用记录或观测历史不足时，可为已知周期任务调用 `protect_index`。
 
 ## 队列和 PostgreSQL 日志
 
@@ -171,7 +185,7 @@ pg-index-steward --report --days 30 --service primary_a --service primary_b
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify pg-index-steward-3.30.0-linux-x86_64.tar.gz \
+gh attestation verify pg-index-steward-3.40.0-linux-x86_64.tar.gz \
   --repo cuipengdba/pg-index-steward --bundle provenance.jsonl \
   --custom-trusted-root trusted_root.jsonl
 ```

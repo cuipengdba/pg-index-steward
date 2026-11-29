@@ -248,9 +248,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS dist/provenance.jsonl --clobber
-          elif [[ "$GITHUB_REF_NAME" != *-* ]]; then
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
             gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS dist/provenance.jsonl --verify-tag --latest --title "PG Index Steward ${GITHUB_REF_NAME#v}" --generate-notes
           else
             gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS dist/provenance.jsonl --verify-tag --generate-notes --prerelease

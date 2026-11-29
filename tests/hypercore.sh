@@ -96,7 +96,12 @@ for label, baseline, measured in zip(('Bloom', 'minmax'), before, after):
     print(f'{label} execution P95: {baseline:.3f} ms -> {measured:.3f} ms ({1-measured/baseline:.1%} lower)')
 assert all(measured <= baseline * .8 for baseline, measured in zip(before, after))
 PY
-latest_before=$(sql -c 'SELECT last(reading,ts) FROM public.telemetry')
+layout_query='SELECT first(reading,ts),last(reading,ts),count(*) FROM public.telemetry WHERE device_group=1'
+latest_before=$(sql -c "$layout_query")
+layout_plan() {
+    sql -c "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) $layout_query" > "$tmp/layout-$1.json"
+}
+layout_plan before
 sql -c "SELECT index_steward.queue_hypercore_layout('public.telemetry','device_group','ts')"
 worker
 same "$(sql -c "SELECT reason FROM index_steward.jobs WHERE id=3")" hypercore_layout_applied
@@ -104,7 +109,19 @@ worker
 worker
 same "$(sql -c "SELECT state FROM index_steward.jobs WHERE id=3")" done
 same "$(sql -c "SELECT segmentby FROM timescaledb_information.chunk_columnstore_settings WHERE hypertable='public.telemetry'::regclass")" device_group
-same "$(sql -c 'SELECT last(reading,ts) FROM public.telemetry')" "$latest_before"
+same "$(sql -c "$layout_query")" "$latest_before"
+layout_plan after
+python3 - "$tmp" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+for stage in ('before', 'after'):
+    plan = json.loads((Path(sys.argv[1]) / f'layout-{stage}.json').read_text())[0]
+    root = plan['Plan']
+    blocks = root.get('Shared Hit Blocks', 0) + root.get('Shared Read Blocks', 0)
+    print(f'Hypercore segmentby {stage}: first/last/count execution {plan["Execution Time"]:.3f} ms, {blocks} shared blocks')
+PY
 same "$(sql -c "$point")" "$point_before"
 same "$(sql -c "$range")" "$range_before"
 sql <<'SQL'

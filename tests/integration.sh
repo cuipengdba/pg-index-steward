@@ -49,7 +49,7 @@ same "$(PGDATABASE=steward_fresh_install sql "SELECT extversion FROM pg_extensio
 sql 'CREATE DATABASE steward_upgrade_30' >/dev/null
 PGDATABASE=steward_upgrade_30 psql -q <<'SQL'
 CREATE EXTENSION pg_stat_statements;
-CREATE EXTENSION pg_index_steward VERSION '3.20.0';
+CREATE EXTENSION pg_index_steward VERSION '3.30.0';
 CREATE TABLE public.legacy_events(ts int);
 UPDATE index_steward.policy SET rollout_percent=70;
 INSERT INTO index_steward.jobs(action,target,signature,detail,state,reason)
@@ -65,10 +65,10 @@ same "$(PGDATABASE=steward_upgrade_30 sql "SELECT state||':'||reason FROM index_
 same "$(PGDATABASE=steward_upgrade_30 sql "SELECT has_table_privilege('steward_reporter','index_steward.jobs','SELECT')")" f
 PGDATABASE=steward_upgrade_30 PGUSER=steward_reporter worker --report --days 7 | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]["report"]; assert r["days"] == 7 and r["jobs"]["pending"] == 1 and r["blockers"][0]["reason"] == "55P03"; ts=r["timeseries"]; assert ts["pair"]["support"] == "not_installed" and ts["jobs"][0]["pending"] == 1 and ts["blockers"][0]["reason"] == "55P03"'
 sql 'CREATE DATABASE steward_upgrade_steps' >/dev/null
-PGDATABASE=steward_upgrade_steps sql "CREATE EXTENSION pg_stat_statements; CREATE EXTENSION pg_index_steward VERSION '3.20.0'" >/dev/null
+PGDATABASE=steward_upgrade_steps sql "CREATE EXTENSION pg_stat_statements; CREATE EXTENSION pg_index_steward VERSION '3.30.0'" >/dev/null
 current_minor=${version#3.}
 current_minor=${current_minor%%.*}
-for ((minor=21; minor<=current_minor; minor++)); do
+for ((minor=31; minor<=current_minor; minor++)); do
     PGDATABASE=steward_upgrade_steps sql "ALTER EXTENSION pg_index_steward UPDATE TO '3.$minor.0'" >/dev/null
 done
 same "$(PGDATABASE=steward_upgrade_steps sql "SELECT extversion FROM pg_extension WHERE extname='pg_index_steward'")" "$version"
@@ -375,6 +375,7 @@ PY
         setting auto_drop_existing on
         reload
         sleep 1.1
+        sql 'UPDATE index_steward.policy SET auto_analyze=false' >/dev/null
         worker --observe-only
         sql "UPDATE index_steward.index_usage SET idle_since=now()-interval '61 days' WHERE index_oid='public.coverage_predecessor'::regclass" >/dev/null
         worker

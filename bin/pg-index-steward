@@ -32,7 +32,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.39.0'
+VERSION = '3.40.0'
 
 
 class DatabaseError(RuntimeError):
@@ -577,7 +577,7 @@ def propose_indexes(db, qstats, deltas, policy):
             for variant in variants:
                 name = 'include' if 'include' in variant else 'partial'
                 option = {**detail, **variant, 'advisory': True, 'plan_evidence': None}
-                if (name == 'include' and policy['auto_covering_indexes'] and policy['use_hypopg']
+                if (name == 'include' and policy['auto_covering_indexes'] and policy['use_hypopg'] and policy['allowed_tables']
                         and allowed_by_policy({'detail': option}, policy)):
                     option['keys'] = ordered
                     option['ddl_preview'] = (f"CREATE INDEX CONCURRENTLY ON {relation(detail['schema'], detail['table'])} "
@@ -1037,7 +1037,8 @@ def ddl_budget(db, policy, job, stage=None):
         if job['detail'].get('source') == 'hypercore_auto_rollback':
             enabled = enabled and current['hypercore_auto_rollback'] and current['allowed_tables']
     if job['detail'].get('include'):
-        enabled = enabled and current and current['auto_covering_indexes'] and current['use_hypopg']
+        enabled = (enabled and current and current['auto_covering_indexes'] and current['use_hypopg']
+                   and current['allowed_tables'])
     if (not current or current['paused'] or seconds < MIN_DDL_WINDOW_SECONDS or
             not enabled or not allowed_by_policy(job, current) or not rollout_allows(job, current)):
         defer_job(db, job, 'window_or_policy_changed', policy)
@@ -2160,7 +2161,7 @@ def create_index(db, job, cfg, remaining, policy):
         return timescale_create(db, job, cfg, policy)
     if detail.get('partition'):
         return partition_step(db, job, cfg, remaining, policy)
-    if detail.get('include') and not policy['auto_covering_indexes']:
+    if detail.get('include') and not (policy['auto_covering_indexes'] and policy['use_hypopg'] and policy['allowed_tables']):
         defer_job(db, job, 'covering_policy', policy)
         return False
     tbl = eligible_table(db, detail['schema'], detail['table'])
