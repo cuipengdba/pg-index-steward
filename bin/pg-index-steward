@@ -33,7 +33,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
 MAX_DDL_TIMEOUT_SECONDS = 43200
-VERSION = '4.2.0'
+VERSION = '4.3.0'
 
 
 class DatabaseError(RuntimeError):
@@ -1525,7 +1525,11 @@ def record_interrupted_timescale_build(db, job):
     try:
         coverage = db.one(f"SELECT {SCHEMA}.timescale_build_snapshot({job['target']}::oid,"
                           f"{literal(detail['build_intent'])}) AS coverage")['coverage']
-        record_timescale_progress(db, job, coverage)
+        db.execute(f"UPDATE {SCHEMA}.jobs SET detail=detail||jsonb_build_object("
+                   f"'coverage',{json_value(coverage)},'last_interrupted_build',jsonb_build_object("
+                   f"'coverage',{json_value(coverage)},'index',{literal(detail['build_intent'])}::text,"
+                   f"'build_epoch',{literal(detail.get('build_epoch'))}::text,'observed_at',clock_timestamp())) "
+                   f"WHERE id={job['id']}")
     except DatabaseError as error:
         event(db, 'timescale_progress_unavailable', job, error.sqlstate)
         return
@@ -1570,6 +1574,10 @@ def timescale_reconcile(db, job, index, policy, cfg):
     coverage = timescale_coverage(db, job)
     record_timescale_progress(db, job, coverage)
     if detail.get('build_epoch') and detail['build_epoch'] != policy['primary_epoch']:
+        db.execute(f"UPDATE {SCHEMA}.jobs SET detail=detail||jsonb_build_object("
+                   f"'last_failover_reconciliation',jsonb_build_object('from_epoch',{literal(detail['build_epoch'])}::text,"
+                   f"'to_epoch',{literal(policy['primary_epoch'])}::text,'coverage',{json_value(coverage)},"
+                   f"'observed_at',clock_timestamp())) WHERE id={job['id']}")
         event(db, 'timescale_reconciled', job, 'timeline_changed')
     if index['valid'] and index['ready'] and coverage['chunks'] == coverage['indexed']:
         finish_timescale_build(db, job, index)

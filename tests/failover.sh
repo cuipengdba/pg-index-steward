@@ -6,6 +6,8 @@ bin=$("$cfg" --bindir)
 lib=$("$cfg" --libdir)
 mode=${2:-native}
 size=${3:-smoke}
+interrupt_phase=${PGIS_SCALE_INTERRUPT_PHASE:-early}
+case "$interrupt_phase" in early|middle|late) ;; *) exit 2 ;; esac
 large_resource=false
 case "$size" in
     smoke|full) ;;
@@ -321,7 +323,11 @@ EOF
         validation_log="$tmp/primary.log"
         if [[ $size == resource500 || $size == resource-smoke ]]; then
             # Interrupt real DDL after it has committed a subset of child indexes.
-            position=$((chunks / 4))
+            case "$interrupt_phase" in
+                early) position=$((chunks / 4)) ;;
+                middle) position=$((chunks / 2)) ;;
+                late) position=$((chunks - chunks / 8)) ;;
+            esac
             chunk=$(sql -c "SELECT c FROM show_chunks('public.events') c ORDER BY c::oid OFFSET $position LIMIT 1")
             prior_index=$(sql -c "SELECT indexrelid FROM pg_index WHERE indrelid='public.events'::regclass AND indisvalid")
             [[ $prior_index =~ ^[0-9]+$ ]]
@@ -387,13 +393,20 @@ EOF
         if ((committed_chunks > 0)); then
             check "$(sql -c "SELECT indisvalid FROM pg_index WHERE indexrelid=$prior_index")" t
             check "$(sql -c "SELECT to_regclass(format('public.%I','$interrupted_index')) IS NULL")" t
+            check "$(sql -c "SELECT count(*) FROM pg_index WHERE indrelid='public.events'::regclass AND indisvalid")" 2
+            check "$(sql -c "SELECT index_steward.timescale_recovery_evidence($job)
+                ->'last_interruption'->'coverage'->>'indexed'")" "$committed_chunks"
+            check "$(sql -c "SELECT (e->'last_promotion'->>'from_epoch' <> e->'last_promotion'->>'to_epoch')
+                FROM index_steward.timescale_recovery_evidence($job) AS e")" t
             grep -q '"event":"timescale_reconciled".*"reason":"timeline_changed"' "$validation_log"
         fi
         grep -q '"event":"blocker_cleared".*"reason":"replication_lag"' "$tmp/primary.log"
         if [[ -n ${PGIS_SCALE_REPORT:-} ]]; then
             sql -c "SELECT json_build_object('heap_bytes',$bytes,'chunks',$chunks,'job_id',id,'state',state,
                 'coverage',detail->'coverage','build_seconds',detail->'build_elapsed_seconds',
-                'interrupted_after_chunks',$committed_chunks,'promoted',$((committed_chunks > 0))=1,
+                'interrupted_after_chunks',$committed_chunks,'interruption_phase','$interrupt_phase',
+                'interrupted_build',detail->'last_interrupted_build',
+                'failover_reconciliation',detail->'last_failover_reconciliation','promoted',$((committed_chunks > 0))=1,
                 'original_query_verified',true,'root_index_valid',true)
                 FROM index_steward.jobs WHERE id=$job" > "$PGIS_SCALE_REPORT"
         fi
