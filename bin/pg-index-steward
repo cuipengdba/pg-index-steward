@@ -31,7 +31,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
              1114, 1184, 1186, 1266, 1700, 2950, 3220}
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
-VERSION = '3.37.0'
+VERSION = '3.38.0'
 
 
 class DatabaseError(RuntimeError):
@@ -644,11 +644,65 @@ def continuously_idle(idx):
             idx['fingerprint'] == idx['prior_fingerprint'] and idx['reset_marker'] == idx['prior_reset'])
 
 
+def record_index_uses(db, rows, source, previous_table):
+    values = [(r['oid'], r['fingerprint'], r['reset_marker'], r['scans']) for r in rows]
+    service = literal(source) if source else "''"
+    filter_service = f'AND p.service={service}' if source else ''
+    for start in range(0, len(values), 200):
+        batch = ','.join(f'({oid}::oid,{literal(fp)},{literal(reset)},{scans}::bigint)'
+                         for oid, fp, reset, scans in values[start:start + 200])
+        db.execute(f"""INSERT INTO {SCHEMA}.index_use_history AS h
+            (source,index_oid,fingerprint,reset_marker,last_used_at)
+            SELECT {service}, v.oid,v.fp,v.reset_marker,clock_timestamp()
+            FROM (VALUES {batch}) AS v(oid,fp,reset_marker,scans)
+            JOIN {SCHEMA}.{previous_table} p ON p.index_oid=v.oid {filter_service}
+            WHERE p.reset_marker=v.reset_marker AND p.fingerprint=v.fp AND p.scans<v.scans
+            ON CONFLICT (source,index_oid) DO UPDATE SET fingerprint=excluded.fingerprint,
+                reset_marker=excluded.reset_marker,last_used_at=excluded.last_used_at,
+                longest_gap_seconds=CASE WHEN h.fingerprint=excluded.fingerprint AND h.reset_marker=excluded.reset_marker
+                    THEN greatest(h.longest_gap_seconds,extract(epoch FROM excluded.last_used_at-h.last_used_at)::bigint)
+                    ELSE 0 END""")
+
+
+def retirement_hold(db, idx):
+    return db.one(f"""SELECT CASE
+        WHEN EXISTS (SELECT FROM {SCHEMA}.index_use_history h WHERE h.index_oid={idx['oid']}
+            AND h.fingerprint={literal(idx['fingerprint'])} AND h.longest_gap_seconds>0
+            AND h.last_used_at+make_interval(secs=>least(730*86400,h.longest_gap_seconds*1.5))>clock_timestamp())
+            THEN 'periodic_index_usage'
+        WHEN EXISTS (SELECT FROM {SCHEMA}.covering_predecessors p
+            JOIN {SCHEMA}.verdicts v ON v.job_id=p.build_job
+            JOIN {SCHEMA}.managed_indexes m ON m.build_job=v.job_id AND m.retired_at IS NULL
+            JOIN pg_index i ON i.indexrelid=m.index_oid AND i.indisvalid AND i.indisready AND i.indislive
+            JOIN pg_class c ON c.oid=i.indexrelid
+            WHERE p.index_oid={idx['oid']} AND p.fingerprint={literal(idx['fingerprint'])}
+              AND m.fingerprint=md5(concat_ws('|',pg_get_indexdef(i.indexrelid),c.relfilenode::text,i.indrelid::text))
+              AND v.state<>'improved') THEN 'replacement_unverified'
+        END AS reason""")['reason']
+
+
+def record_covering_predecessors(db, job, idx):
+    db.execute(f"""INSERT INTO {SCHEMA}.covering_predecessors (build_job,index_oid,fingerprint)
+        SELECT {job['id']},old.indexrelid,
+            md5(concat_ws('|',pg_get_indexdef(old.indexrelid),c.relfilenode::text,old.indrelid::text))
+        FROM pg_index new JOIN pg_index old ON old.indrelid=new.indrelid
+        JOIN pg_class c ON c.oid=old.indexrelid
+        WHERE new.indexrelid={idx['oid']} AND old.indexrelid<>new.indexrelid
+          AND c.relam=(SELECT relam FROM pg_class WHERE oid=new.indexrelid)
+          AND old.indisvalid AND old.indisready AND old.indislive AND NOT old.indisunique
+          AND old.indpred IS NULL AND old.indexprs IS NULL AND old.indnatts=old.indnkeyatts
+          AND old.indnkeyatts<=new.indnkeyatts
+          AND NOT EXISTS (SELECT FROM generate_series(0,old.indnkeyatts-1) AS p(pos)
+              WHERE old.indkey[p.pos]<>new.indkey[p.pos] OR old.indclass[p.pos]<>new.indclass[p.pos]
+                 OR old.indcollation[p.pos]<>new.indcollation[p.pos] OR old.indoption[p.pos]<>new.indoption[p.pos])
+        ON CONFLICT DO NOTHING""")
+
+
 def observe_indexes(db, policy):
     batch = []
-    for idx in index_inventory(db, idle_days=policy['idle_days']):
-        if not idx['valid']:
-            continue
+    inventory = [idx for idx in index_inventory(db, idle_days=policy['idle_days']) if idx['valid']]
+    record_index_uses(db, inventory, '', 'index_usage')
+    for idx in inventory:
         idle = continuously_idle(idx)
         since = literal(idx['idle_since']) + '::timestamptz' if idle else 'clock_timestamp()'
         batch.append(f"({idx['oid']},{literal(idx['fingerprint'])},{idx['scans']},clock_timestamp(),"
@@ -704,6 +758,7 @@ def observe_replicas(db, policy):
                           to_jsonb(s)->>'stats_reset') AS reset_marker
                 FROM pg_stat_all_indexes s JOIN pg_class c ON c.oid=s.indexrelid
                 JOIN pg_stat_database d ON d.datname=current_database()""")
+            record_index_uses(db, rows, service, 'replica_usage')
             for start in range(0, len(rows), 200):
                 batch = rows[start:start + 200]
                 values = ','.join(f"({literal(service)},{int(row['oid'])},{row['scans']},"
@@ -2151,6 +2206,8 @@ def create_index(db, job, cfg, remaining, policy):
                         ON CONFLICT (job_id) DO UPDATE SET index_oid=excluded.index_oid,
                             index_fingerprint=excluded.index_fingerprint,baseline=excluded.baseline,
                             observations='[]',state='observing',indexed_at=excluded.indexed_at,updated_at=clock_timestamp()""")
+        if detail.get('include'):
+            record_covering_predecessors(db, job, idx)
         update_job(db, job, 'done', 'Index valid; observing natural traffic')
     except DatabaseError as exc:
         idx = fetch_index(db, detail['schema'], detail['index'], tbl['oid'])
@@ -2223,6 +2280,11 @@ def drop_index(db, job, cfg, guards, remaining, policy):
     if not permitted or not replica_allows_drop(db, idx, guards, policy):
         defer_job(db, job, 'drop_disabled' if not permitted else 'replica_usage_unverified', policy)
         return False
+    if not rollback:
+        reason = retirement_hold(db, idx)
+        if reason:
+            defer_job(db, job, reason, policy)
+            return False
     if not idx['valid'] or (not rollback and (not continuously_idle(idx) or not idx['idle_long'])):
         update_job(db, job, 'cancelled', 'Idle evidence no longer qualifies')
         return False

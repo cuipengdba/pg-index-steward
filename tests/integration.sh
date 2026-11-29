@@ -356,5 +356,50 @@ try:
 finally:
     db.close()
 PY
+    if [[ $(sql "SELECT to_regclass('index_steward.covering_predecessors') IS NOT NULL") == t ]]; then
+        sql 'CREATE INDEX coverage_predecessor ON public.coverage_fixture(device)' >/dev/null
+        python3 - "$root/bin/pg-index-steward" "$pglib/libpq.so.5" "$covering_index" <<'PY'
+import runpy
+import sys
+
+steward = runpy.run_path(sys.argv[1])
+db = steward['Database'](sys.argv[2], '')
+try:
+    idx = db.one("SELECT * FROM index_steward.managed_indexes WHERE index_oid="
+                 + steward['literal']('public.' + sys.argv[3]) + "::regclass")
+    steward['record_covering_predecessors'](db, {'id': idx['build_job']}, {'oid': idx['index_oid']})
+    assert db.one('SELECT count(*) AS n FROM index_steward.covering_predecessors')['n'] == 1
+finally:
+    db.close()
+PY
+        setting auto_drop_existing on
+        reload
+        worker --observe-only
+        sql "UPDATE index_steward.index_usage SET idle_since=now()-interval '61 days' WHERE index_oid='public.coverage_predecessor'::regclass" >/dev/null
+        worker
+        predecessor="action='drop' AND detail->>'name'='coverage_predecessor'"
+        if [[ $(sql "SELECT reason FROM index_steward.jobs WHERE $predecessor") != replacement_unverified ]]; then
+            psql -c "SELECT * FROM index_steward.index_usage WHERE index_oid='public.coverage_predecessor'::regclass;
+                     SELECT id,state,reason,detail->>'name' AS name FROM index_steward.jobs WHERE action='drop';
+                     SELECT paused,idle_days,rollout_percent FROM index_steward.policy;"
+            tail -25 "$tmp/server.log"
+        fi
+        same "$(sql "SELECT reason FROM index_steward.jobs WHERE $predecessor")" replacement_unverified
+        psql -q <<'SQL'
+UPDATE index_steward.verdicts SET state='improved'
+    WHERE job_id IN (SELECT build_job FROM index_steward.covering_predecessors);
+-- Time-shift observation evidence to simulate a 90-day recurring workload.
+INSERT INTO index_steward.index_use_history
+SELECT '',index_oid,fingerprint,reset_marker,now()-interval '61 days',90*86400
+FROM index_steward.index_usage WHERE index_oid='public.coverage_predecessor'::regclass;
+UPDATE index_steward.jobs SET next_attempt_at=now() WHERE action='drop' AND target='public.coverage_predecessor'::regclass;
+SQL
+        worker
+        same "$(sql "SELECT reason FROM index_steward.jobs WHERE $predecessor")" periodic_index_usage
+        sql "UPDATE index_steward.index_use_history SET last_used_at=now()-interval '140 days';
+             UPDATE index_steward.jobs SET next_attempt_at=now() WHERE $predecessor" >/dev/null
+        worker
+        same "$(sql "SELECT state||':'||reason FROM index_steward.jobs WHERE $predecessor")" done:idle
+    fi
 fi
 printf 'Integration passed: %s\n' "$("$pg_config" --version)"
