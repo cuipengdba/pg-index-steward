@@ -334,12 +334,14 @@ SQL
                  SELECT id,state,detail FROM index_steward.jobs WHERE target='public.coverage_fixture'::regclass;"
     fi
     same "$qualification" write_sample_pending
-    sql "UPDATE index_steward.covering_write_samples SET sampled_at=now()-interval '20 seconds',updates=updates-4000" >/dev/null
     covering_load
+    sql "UPDATE index_steward.covering_write_samples SET sampled_at=now()-interval '20 seconds',updates=updates-400000
+         WHERE table_oid='public.coverage_fixture'::regclass" >/dev/null
     worker --observe-only
     same "$(sql "SELECT detail->>'qualification' FROM index_steward.jobs WHERE $candidate")" write_budget
-    sql "UPDATE index_steward.covering_write_samples SET updates=updates+4000,sampled_at=now()-interval '20 seconds'" >/dev/null
     covering_load
+    sql "UPDATE index_steward.covering_write_samples SET updates=updates+400000,sampled_at=now()-interval '20 seconds'
+         WHERE table_oid='public.coverage_fixture'::regclass" >/dev/null
     worker
     same "$(sql "SELECT state||':'||(detail->>'qualification') FROM index_steward.jobs WHERE $candidate")" done:qualified
     covering_index=$(sql "SELECT detail->>'index' FROM index_steward.jobs WHERE $candidate")
