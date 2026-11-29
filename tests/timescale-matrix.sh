@@ -36,6 +36,11 @@ INSERT INTO public.matrix_events SELECT '2026-01-01 UTC'::timestamptz + i*interv
 ANALYZE public.matrix_events;
 UPDATE index_steward.policy SET min_free_bytes=0,ddl_per_cycle=2;
 SQL
+has_wal_policy=$(sql -c "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='index_steward.policy'::regclass AND attname='timescale_min_wal_free_bytes')")
+if [[ $has_wal_policy == t && -n ${PGIS_DISK_FIXTURE:-} ]]; then
+    # The dedicated 256 MiB volume tests exhaustion below the data reserve.
+    sql -c 'UPDATE index_steward.policy SET timescale_min_wal_free_bytes=0'
+fi
 same "$(sql -c "SELECT extversion FROM pg_extension WHERE extname='timescaledb'")" "$version"
 if [[ ${PGIS_TEST_PG19_CANDIDATE:-0} == 1 ]]; then
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -112,7 +117,6 @@ if [[ $version == 2.32.1 ]]; then
     grep -q 'stall_recheck_ready' "$tmp/server.log"
 fi
 if [[ $version == 2.32.1 ]]; then
-    has_wal_policy=$(sql -c "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='index_steward.policy'::regclass AND attname='timescale_min_wal_free_bytes')")
     if [[ $has_wal_policy == t ]]; then
         # Pin the requested WAL reserve above the actual free capacity. The
         # same job must become runnable when the required capacity changes.
