@@ -33,7 +33,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
 MAX_DDL_TIMEOUT_SECONDS = 43200
-VERSION = '4.5.0'
+VERSION = '4.6.0'
 
 
 class DatabaseError(RuntimeError):
@@ -517,13 +517,29 @@ def covering_write_rate(db, target, detail, record=True):
     return rate
 
 
-def covering_plan_qualifies(plans):
+def candidate_plan_qualifies(plans, usage):
     qualifying = {}
     for plan in plans:
-        if (plan.get('candidate_index_only_scan')
-                and plan['after_cost'] <= plan['before_cost'] * .8):
+        if plan.get(usage) and plan['before_cost'] > 0 and plan['after_cost'] <= plan['before_cost'] * .8:
             qualifying.setdefault(plan['sample'], set()).add(plan['mode'])
     return any(modes == {'force_generic_plan','force_custom_plan'} for modes in qualifying.values())
+
+
+def covering_plan_qualifies(plans):
+    return candidate_plan_qualifies(plans, 'candidate_index_only_scan')
+
+
+def advisory_candidate_qualification(db, table_oid, detail, policy):
+    if not (policy['auto_plan_verified_indexes'] and policy['use_hypopg'] and policy['allowed_tables']
+            and allowed_by_policy({'detail': detail}, policy)):
+        return 'plan_verified_policy', None
+    rate = covering_write_rate(db, table_oid, detail)
+    if rate is None:
+        return 'write_sample_pending', None
+    if rate > policy['covering_max_write_rows_per_second']:
+        return 'write_budget', None
+    plans = measured_plans(db, table_oid, detail)
+    return ('qualified' if candidate_plan_qualifies(plans, 'uses_candidate') else 'plan_evidence'), plans
 
 
 def propose_indexes(db, qstats, deltas, policy):
@@ -548,14 +564,19 @@ def propose_indexes(db, qstats, deltas, policy):
             if base_covered and not policy['auto_covering_indexes']:
                 continue
             ordered = covering_keys(db, target, item, keys) if policy['auto_covering_indexes'] else keys
-            sig = hashlib.sha256(json.dumps([*pair, keys, ordered] if ordered != keys else [*pair, keys],
-                                           ensure_ascii=False).encode()).hexdigest()[:24]
+            verified = bool(item.get('advisory'))
+            signature_basis = [*pair, keys, ordered] if ordered != keys else [*pair, keys]
+            if verified:
+                signature_basis.append('plan-verified')
+            sig = hashlib.sha256(json.dumps(signature_basis, ensure_ascii=False).encode()).hexdigest()[:24]
             detail = proposals.setdefault((target['oid'], sig), dict(schema=pair[0], table=pair[1], keys=keys,
                                          index='pgis_' + sig, score=0, samples=[], advisory=True,
                                          estimated_table_bytes=target['bytes']))
             detail['base_covered'] = base_covered
             detail['covering_keys'] = ordered
             detail['advisory'] = detail['advisory'] and item.get('advisory', False)
+            if verified:
+                detail['plan_verified_candidate'] = True
             detail['score'] += row['elapsed']
             sample = {k: row[k] for k in ('userid', 'queryid', 'toplevel', 'calls', 'elapsed', 'reads', 'hits',
                                          'wal_bytes', 'sampled_epoch', 'period_seconds')}
@@ -599,6 +620,12 @@ def propose_indexes(db, qstats, deltas, policy):
                 upsert_job(db, 'create', target, sig + ':' + name, option)
             if prefer_covering:
                 detail['advisory'] = True
+        elif detail.get('plan_verified_candidate') and not base_covered and position < 10:
+            qualification, plans = advisory_candidate_qualification(db, target, detail, policy)
+            detail['qualification'] = qualification
+            if plans is not None:
+                detail['plan_evidence'] = {'registered_samples': plans}
+            detail['advisory'] = qualification != 'qualified'
         if not base_covered:
             upsert_job(db, 'create', target, sig, detail)
 
@@ -1068,6 +1095,9 @@ def ddl_budget(db, policy, job, stage=None):
             enabled = enabled and current['hypercore_auto_rollback'] and current['allowed_tables']
     if job['detail'].get('include'):
         enabled = (enabled and current and current['auto_covering_indexes'] and current['use_hypopg']
+                   and current['allowed_tables'])
+    if job['detail'].get('plan_verified_candidate'):
+        enabled = (enabled and current and current['auto_plan_verified_indexes'] and current['use_hypopg']
                    and current['allowed_tables'])
     if (not current or current['paused'] or seconds < MIN_DDL_WINDOW_SECONDS or
             not enabled or not allowed_by_policy(job, current) or not rollout_allows(job, current)):
@@ -2252,6 +2282,11 @@ def create_index(db, job, cfg, remaining, policy):
     if not tbl or tbl['oid'] != job['target'] or covered(db, tbl['oid'], detail['keys'], include=detail.get('include', [])):
         update_job(db, job, 'cancelled', 'Table changed or an index now covers the candidate')
         return False
+    if detail.get('plan_verified_candidate'):
+        qualification, _ = advisory_candidate_qualification(db, tbl['oid'], detail, policy)
+        if qualification != 'qualified':
+            defer_job(db, job, qualification, policy)
+            return False
     if detail.get('include'):
         rate = covering_write_rate(db, tbl['oid'], detail)
         if rate is None or rate > policy['covering_max_write_rows_per_second']:

@@ -411,4 +411,45 @@ SQL
         same "$(sql "SELECT state||':'||reason FROM index_steward.jobs WHERE $predecessor")" done:idle
     fi
 fi
+psql -q <<'SQL'
+CREATE TABLE public.top_readings(seq int NOT NULL, reading int NOT NULL, padding text);
+INSERT INTO public.top_readings SELECT i, i*2, repeat('x',120) FROM generate_series(1,25000) i;
+ANALYZE public.top_readings;
+INSERT INTO index_steward.plan_samples(table_oid,label,statement)
+VALUES ('public.top_readings'::regclass,'top_readings',
+        'SELECT reading FROM public.top_readings ORDER BY seq DESC LIMIT 10');
+UPDATE index_steward.policy SET auto_plan_verified_indexes=true,
+    allowed_tables=ARRAY['"public"."top_readings"'];
+SQL
+top_sql='SELECT reading FROM public.top_readings ORDER BY seq DESC LIMIT 10'
+expected=$(sql "$top_sql")
+python3 - "$root/bin/pg-index-steward" "$pglib/libpq.so.5" "$top_sql" <<'PY'
+import json
+import runpy
+import sys
+
+steward = runpy.run_path(sys.argv[1])
+db = steward['Database'](sys.argv[2], '')
+try:
+    query = sys.argv[3]
+    shape = db.one('SELECT index_steward.candidates(' + steward['literal'](query) + ') AS shape')['shape']
+    assert shape[0]['advisory'] and shape[0]['eq'] == ['seq'], shape
+    delta = dict(userid=10, queryid=1234, toplevel=True, calls=100, elapsed=1500,
+                 reads=0, hits=20000, wal_bytes=0, sampled_epoch=0, period_seconds=60,
+                 candidate_shape=shape)
+    policy = db.one('SELECT * FROM index_steward.policy')
+    steward['propose_indexes'](db, None, [delta], policy)
+    db.execute("UPDATE index_steward.covering_write_samples SET sampled_at=clock_timestamp()-interval '20 seconds' "
+               "WHERE table_oid='public.top_readings'::regclass")
+    steward['propose_indexes'](db, None, [delta], policy)
+    detail = db.one("SELECT detail FROM index_steward.jobs WHERE target='public.top_readings'::regclass")['detail']
+    assert detail['qualification'] == 'qualified' and not detail['advisory'], json.dumps(detail)
+finally:
+    db.close()
+PY
+worker
+same "$(sql "SELECT state FROM index_steward.jobs WHERE target='public.top_readings'::regclass")" done
+top_index=$(sql "SELECT detail->>'index' FROM index_steward.jobs WHERE target='public.top_readings'::regclass")
+[[ $(sql "EXPLAIN (ANALYZE,BUFFERS) $top_sql") == *"Index Scan Backward using $top_index"* ]]
+same "$(sql "$top_sql")" "$expected"
 printf 'Integration passed: %s\n' "$("$pg_config" --version)"
