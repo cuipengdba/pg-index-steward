@@ -7,12 +7,21 @@ experimental=${3:-OFF}
 bin=$("$cfg" --bindir)
 lib=$("$cfg" --libdir)
 tmp=$(mktemp -d "${PGIS_DISK_FIXTURE:-/tmp}/pgis-tsmatrix.XXXXXX")
-trap 'rc=$?; if ((rc)); then tail -80 "$tmp/server.log" >&2 || true; fi; "$bin/pg_ctl" -D "$tmp/data" -m fast stop >/dev/null 2>&1 || true; rm -rf -- "$tmp"' EXIT
+socket=''
+cleanup() {
+    local rc=$?
+    if ((rc)); then tail -80 "$tmp/server.log" >&2 || true; fi
+    "$bin/pg_ctl" -D "$tmp/data" -m fast stop >/dev/null 2>&1 || true
+    if [[ -n $socket ]]; then rmdir -- "$socket" || true; fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+# PGDATA can sit deep inside a mounted fixture. Keep the Unix socket path short.
+socket=$(mktemp -d /tmp/pgis-ts-sock.XXXXXX)
 "$bin/initdb" -A trust --no-locale -D "$tmp/data" >/dev/null
-mkdir "$tmp/socket"
 cat >> "$tmp/data/postgresql.conf" <<EOF
 listen_addresses = ''
-unix_socket_directories = '$tmp/socket'
+unix_socket_directories = '$socket'
 shared_preload_libraries = 'timescaledb,pg_stat_statements,pg_index_steward'
 timescaledb.telemetry_level = 'off'
 timezone = 'UTC'
@@ -20,7 +29,7 @@ pg_index_steward.maintenance_window = '$(date -u -d "1 hour ago" +%H:%M)-$(date 
 EOF
 "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/server.log" -w start >/dev/null
 unset PGPORT PGUSER PGSERVICE PGOPTIONS PGHOSTADDR
-export PGHOST="$tmp/socket" PGDATABASE=postgres
+export PGHOST="$socket" PGDATABASE=postgres
 sql() { "$bin/psql" -X -v ON_ERROR_STOP=1 -Atq "$@"; }
 worker() { python3 "$root/bin/pg-index-steward" --libpq "$lib/libpq.so.5" --once "$@"; }
 same() { [[ $1 == "$2" ]] || { printf 'expected %s, got %s\n' "$2" "$1" >&2; exit 1; }; }
