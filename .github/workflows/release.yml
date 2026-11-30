@@ -51,7 +51,7 @@ jobs:
           mkdir -p "payload/$ARCH/pg$PG_MAJOR"
           cp pg_index_steward.so "payload/$ARCH/pg$PG_MAJOR/"
           sudo bash ./install.sh --files-only --pg-config "$pgconfig"
-          PGIS_TEST_UPGRADE_FROM=3.40.0 bash tests/integration.sh "$pgconfig"
+          PGIS_TEST_UPGRADE_FROM=4.0.0 bash tests/integration.sh "$pgconfig"
           bash tests/recovery.sh "$pgconfig"
           bash tests/failover.sh "$pgconfig"
           bash tests/cluster.sh "$pgconfig"
@@ -255,8 +255,9 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
           version=$(sed -n "s/^default_version = '\(.*\)'$/\1/p" pg_index_steward.control)
           archive="dist/pg-index-steward-$version-linux-$ARCH.tar.gz"
-          baseline_name="pg-index-steward-3.40.0-linux-$ARCH.tar.gz"
-          gh release download v3.40.0 --repo "$GITHUB_REPOSITORY" --dir baseline \
+          baseline_version=4.0.0
+          baseline_name="pg-index-steward-$baseline_version-linux-$ARCH.tar.gz"
+          gh release download "v$baseline_version" --repo "$GITHUB_REPOSITORY" --dir baseline \
             --pattern "$baseline_name" --pattern SHA256SUMS --pattern provenance.jsonl
           (cd baseline && sha256sum --ignore-missing -c SHA256SUMS)
           gh attestation verify "baseline/$baseline_name" --repo "$GITHUB_REPOSITORY" \

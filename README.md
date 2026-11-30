@@ -180,7 +180,7 @@ pg-index-steward --report --days 30 --service primary_a --service primary_b
 
 ## 测试、打包与发布
 
-`tests/integration.sh`、`tests/recovery.sh` 和 `tests/failover.sh` 使用独立临时 PGDATA，覆盖安装、升级、锁冲突恢复、分区任务、主备切换和混合读写。GitHub Actions 在原生 x86_64 与 ARM64 runner 上分别验证 PG14–19。离线升级从已发布的 v3.40.0 签名包开始，使用隔离数据库验证配置、队列与已有索引。测试规模与结果见 [验收记录](BENCHMARKS.md)，版本变更见 [CHANGELOG](CHANGELOG.md) 与 [ROADMAP](ROADMAP.md)。
+`tests/integration.sh`、`tests/recovery.sh` 和 `tests/failover.sh` 使用独立临时 PGDATA，覆盖安装、升级、锁冲突恢复、分区任务、主备切换和混合读写。GitHub Actions 在原生 x86_64 与 ARM64 runner 上分别验证 PG14–19。离线升级从已发布的 v4.0.0 签名包开始，使用隔离数据库验证配置、队列、已有索引及升级前的排队任务能否继续执行。测试规模与结果见 [验收记录](BENCHMARKS.md)，版本变更见 [CHANGELOG](CHANGELOG.md) 与 [ROADMAP](ROADMAP.md)。
 
 下载包、`SHA256SUMS` 和 `provenance.jsonl` 后可核对哈希和 GitHub 构建签名。完全离线校验时，在联网环境提前运行 `gh attestation trusted-root > trusted_root.jsonl` 并携带可信根及校验工具。
 

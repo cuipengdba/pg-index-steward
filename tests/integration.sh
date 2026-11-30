@@ -47,7 +47,7 @@ sql 'CREATE DATABASE steward_fresh_install' >/dev/null
 PGDATABASE=steward_fresh_install sql 'CREATE EXTENSION pg_stat_statements; CREATE EXTENSION pg_index_steward' >/dev/null
 same "$(PGDATABASE=steward_fresh_install sql "SELECT extversion FROM pg_extension WHERE extname='pg_index_steward'")" "$version"
 previous_stable=${PGIS_TEST_UPGRADE_FROM:-3.30.0}
-[[ $previous_stable == 3.30.0 || $previous_stable == 3.40.0 ]]
+[[ $previous_stable == 3.30.0 || $previous_stable == 3.40.0 || $previous_stable == 4.0.0 ]]
 sql 'CREATE DATABASE steward_upgrade_direct' >/dev/null
 PGDATABASE=steward_upgrade_direct psql -q -v previous_stable="$previous_stable" <<'SQL'
 CREATE EXTENSION pg_stat_statements;

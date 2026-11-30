@@ -31,7 +31,7 @@ if [[ -n $baseline_archive ]]; then
     mkdir "$tmp/baseline"
     tar -xzf "$baseline_archive" --strip-components=1 -C "$tmp/baseline"
     baseline=$(sed -nE "s/^default_version = '([^']+)'$/\1/p" "$tmp/baseline/pg_index_steward.control")
-    test "$baseline" = 3.40.0
+    [[ $baseline == 3.40.0 || $baseline == 4.0.0 ]]
     bash "$tmp/baseline/install.sh" --pg-config "$cfg" --data-dir "$tmp/data" --pg-user "$owner" --no-service
     start
     sql -c 'CREATE DATABASE upgrade_fixture'
@@ -45,6 +45,16 @@ INSERT INTO index_steward.jobs(action,target,signature,detail,state,reason,next_
 VALUES ('create','public.events'::regclass,'offline-fixture','{"timescale":true}',
         'queued','replication_lag','2030-01-01 00:00+00');
 SQL
+    if [[ $baseline == 4.0.0 ]]; then
+        dbsql upgrade_fixture <<'SQL'
+CREATE TABLE public.pending_index(device int, payload text);
+INSERT INTO public.pending_index SELECT i,repeat('p',200) FROM generate_series(1,20000) i;
+ANALYZE public.pending_index;
+INSERT INTO index_steward.jobs(action,target,signature,detail)
+VALUES ('create','public.pending_index'::regclass,'offline-runner',
+    '{"schema":"public","table":"pending_index","keys":["device"],"index":"pgis_offline_pending","samples":[]}');
+SQL
+    fi
     test "$(dbsql upgrade_fixture -c "SELECT extversion FROM pg_extension WHERE extname='pg_index_steward'")" = "$baseline"
     "${as_pg[@]}" "$bin/pg_ctl" -D "$tmp/data" -m fast -w stop >/dev/null
 fi
@@ -66,6 +76,17 @@ if [[ -n $baseline_archive ]]; then
     test "$(dbsql upgrade_fixture -c "SELECT indisvalid FROM pg_index WHERE indexrelid='public.events_ts'::regclass")" = t
     test "$(dbsql upgrade_fixture -c 'SELECT count(*) FROM index_steward.hypercore_compatibility')" = 3
     "$bin/pg-index-steward" --version | grep -Fx "PG Index Steward $expected"
+    if [[ $baseline == 4.0.0 ]]; then
+        test "$(dbsql upgrade_fixture -c "SELECT state FROM index_steward.jobs WHERE signature='offline-runner'")" = queued
+        dbsql upgrade_fixture -c 'UPDATE index_steward.policy SET rollout_percent=100,min_free_bytes=0'
+        dbsql upgrade_fixture -c "ALTER DATABASE upgrade_fixture SET timezone TO 'UTC'"
+        window="$(date -u -d '1 hour ago' +%H:%M)-$(date -u -d '1 hour' +%H:%M)"
+        dbsql upgrade_fixture -c "ALTER DATABASE upgrade_fixture SET pg_index_steward.maintenance_window TO '$window'"
+        "${as_pg[@]}" "$bin/pg-index-steward" --once --libpq "$("$cfg" --libdir)/libpq.so.5" \
+            --conninfo "host=$tmp/socket dbname=upgrade_fixture"
+        test "$(dbsql upgrade_fixture -c "SELECT state FROM index_steward.jobs WHERE signature='offline-runner'")" = done
+        test "$(dbsql upgrade_fixture -c "SELECT indisvalid FROM pg_index WHERE indexrelid='public.pgis_offline_pending'::regclass")" = t
+    fi
     printf 'Upgraded the installed offline bundle from %s to %s\n' "$baseline" "$expected"
 elif [[ $expected == 3.40.0 ]]; then
     sql -c 'CREATE DATABASE upgrade_fixture'
