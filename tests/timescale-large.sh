@@ -115,18 +115,8 @@ interrupt_at() {
     same "$locked" locked
     # Give the fixture time to observe the backend before terminating it even
     # when the test host is busy. Production workers retain their lock timeout.
-    python3 - "$root/bin/pg-index-steward" "$lib/libpq.so.5" >"$tmp/interrupted-worker.log" 2>&1 <<'PY' &
-import runpy
-import sys
-
-steward = runpy.run_path(sys.argv[1])
-db = steward['Database'](sys.argv[2], '')
-try:
-    db.execute("SET lock_timeout='60s'")
-    steward['run_cycle'](db, steward['settings'](db), True)
-finally:
-    db.close()
-PY
+    python3 "$root/tests/timescale-interrupt.py" "$root/bin/pg-index-steward" "$lib/libpq.so.5" \
+        >"$tmp/interrupted-worker.log" 2>&1 &
     worker_pid=$!
     victims="SELECT pid FROM pg_stat_activity WHERE application_name='pg-index-steward' AND query LIKE 'CREATE INDEX %' AND wait_event_type='Lock'"
     victim=''

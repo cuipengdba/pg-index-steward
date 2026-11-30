@@ -337,7 +337,9 @@ EOF
             printf '%s\n' 'BEGIN;' "LOCK $chunk IN SHARE UPDATE EXCLUSIVE MODE;" "SELECT 'locked';" >&"$lock_in"
             read -r -t 10 -u "$lock_out" locked
             check "$locked" locked
-            cycle > "$tmp/interrupted-worker.log" 2>&1 &
+            # Keep the DDL observable while the test polls for the chunk lock.
+            python3 "$root/tests/timescale-interrupt.py" "$root/bin/pg-index-steward" "$lib/libpq.so.5" \
+                >"$tmp/interrupted-worker.log" 2>&1 &
             worker_pid=$!
             deadline=$((SECONDS+43200))
             victim=''
