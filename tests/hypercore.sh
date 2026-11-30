@@ -154,11 +154,12 @@ import sys
 steward = runpy.run_path(sys.argv[1])
 db = steward['Database'](sys.argv[2], '')
 try:
+    policy = db.one('SELECT * FROM index_steward.policy WHERE singleton')
     row = db.one('SELECT baseline->0 AS sample,extract(epoch FROM indexed_at)::float8 AS cutoff FROM index_steward.verdicts WHERE job_id=4')
     for minute in range(1, 4):
         sample = {**row['sample'], 'sampled_epoch': row['cutoff'] + minute * 60 + 1,
                   'elapsed': 150, 'hits': 150, 'wal_bytes': 0}
-        steward['measure'](db, [sample], {})
+        steward['measure'](db, [sample], policy)
 finally:
     db.close()
 PY
