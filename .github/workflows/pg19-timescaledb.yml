@@ -54,8 +54,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-22.04, ubuntu-22.04-arm]
-    runs-on: ${{ matrix.runner }}
+        platform:
+          - {runner: ubuntu-22.04, arch: x86_64}
+          - {runner: ubuntu-22.04-arm, arch: aarch64}
+    runs-on: ${{ matrix.platform.runner }}
     env:
       TS_VERSION: ${{ needs.upstream.outputs.version }}
       PGIS_TEST_PG19_CANDIDATE: '1'
@@ -72,16 +74,66 @@ jobs:
           bash tests/timescale-matrix.sh /tmp/pgis-pg19/bin/pg_config "$TS_VERSION" OFF
           bash tests/timescale-large.sh /tmp/pgis-pg19/bin/pg_config
       - name: Qualify Hypercore separately
-        run: bash tests/hypercore.sh /tmp/pgis-pg19/bin/pg_config
+        env:
+          PGIS_HYPERCORE_ROWS: '1000000'
+        run: |
+          PGIS_HYPERCORE_REPORT="$RUNNER_TEMP/hypercore-pg19.json" \
+            bash tests/hypercore.sh /tmp/pgis-pg19/bin/pg_config
+      - name: Record verified version pair
+        env:
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          python3 - "$RUNNER_TEMP/pair-$ARCH.json" "$ARCH" "$TS_VERSION" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          path, arch, timescale = sys.argv[1:]
+          postgres = subprocess.check_output(['/tmp/pgis-pg19/bin/pg_config', '--version'], text=True).strip()
+          with open(path, 'w', encoding='utf-8') as report:
+              json.dump({'postgres': postgres, 'timescaledb': timescale, 'architecture': arch,
+                         'commit': os.environ['GITHUB_SHA'], 'experimental': False,
+                         'rowstore': 'passed', 'hypercore': 'passed'}, report, indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg19-qualification-${{ matrix.platform.arch }}
+          path: |
+            ${{ runner.temp }}/pair-*.json
+            ${{ runner.temp }}/hypercore-pg19.json
+          if-no-files-found: error
 
   record:
     needs: [upstream, qualify]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pg19-qualification-*
+          path: qualification
       - name: Record the successful dual-architecture workflow
         env:
           TS_VERSION: ${{ needs.upstream.outputs.version }}
         run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          for arch in ('x86_64', 'aarch64'):
+              directory = Path('qualification') / f'pg19-qualification-{arch}'
+              record = json.loads((directory / f'pair-{arch}.json').read_text())
+              assert record['postgres'] == 'PostgreSQL 19.0'
+              assert record['timescaledb'] == os.environ['TS_VERSION']
+              assert record['commit'] == os.environ['GITHUB_SHA']
+              assert record['architecture'] == arch and record['experimental'] is False
+              assert record['rowstore'] == record['hypercore'] == 'passed'
+              assert json.loads((directory / 'hypercore-pg19.json').read_text())['rows'] == 1000000
+          PY
           printf 'PG19 / TimescaleDB %s passed on x86_64 and ARM64. %s/%s/actions/runs/%s\n' \
             "$TS_VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > "$RUNNER_TEMP/pg19-qualified"
           cat "$RUNNER_TEMP/pg19-qualified" >> "$GITHUB_STEP_SUMMARY"
