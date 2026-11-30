@@ -81,7 +81,14 @@ if [[ -n $baseline_archive ]]; then
         dbsql upgrade_fixture -c 'UPDATE index_steward.policy SET rollout_percent=100,min_free_bytes=0'
         dbsql upgrade_fixture -c "ALTER DATABASE upgrade_fixture SET timezone TO 'UTC'"
         window="$(date -u -d '1 hour ago' +%H:%M)-$(date -u -d '1 hour' +%H:%M)"
-        dbsql upgrade_fixture -c "ALTER DATABASE upgrade_fixture SET pg_index_steward.maintenance_window TO '$window'"
+        # The window is a PGC_SIGHUP setting and must be loaded by the server.
+        sql -c "ALTER SYSTEM SET pg_index_steward.maintenance_window TO '$window'"
+        sql -c 'SELECT pg_reload_conf()' >/dev/null
+        for _ in {1..20}; do
+            [[ $(sql -c 'SHOW pg_index_steward.maintenance_window') == "$window" ]] && break
+            sleep 0.25
+        done
+        test "$(sql -c 'SHOW pg_index_steward.maintenance_window')" = "$window"
         "${as_pg[@]}" "$bin/pg-index-steward" --once --libpq "$("$cfg" --libdir)/libpq.so.5" \
             --conninfo "host=$tmp/socket dbname=upgrade_fixture"
         test "$(dbsql upgrade_fixture -c "SELECT state FROM index_steward.jobs WHERE signature='offline-runner'")" = done
