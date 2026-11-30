@@ -95,6 +95,21 @@ fi
 sql() { "$bin/psql" -X -v ON_ERROR_STOP=1 -Atq "$@"; }
 cycle() { python3 "$root/bin/pg-index-steward" --libpq "$lib/libpq.so.5" --once "$@"; }
 check() { if [[ $1 != "$2" ]]; then printf 'expected %s, got %s\n' "$2" "$1" >&2; exit 1; fi; }
+open_scale_window() {
+    # Loading and copying the fixture can take hours. Open an executable
+    # window before fault injection rather than consuming it during setup.
+    local start end window
+    start=$(date -u -d '15 minutes ago' +%H:%M)
+    end=$(date -u -d '45 minutes ago' +%H:%M)
+    window="$start-$end"
+    sql -c "ALTER SYSTEM SET pg_index_steward.maintenance_window='$window'"
+    check "$(sql -c 'SELECT pg_reload_conf()')" t
+    for _ in {1..40}; do
+        [[ $(sql -c 'SHOW pg_index_steward.maintenance_window') == "$window" ]] && return
+        sleep .25
+    done
+    check "$(sql -c 'SHOW pg_index_steward.maintenance_window')" "$window"
+}
 sql <<'SQL'
 CREATE EXTENSION pg_stat_statements;
 CREATE EXTENSION pg_index_steward VERSION '1.0.0';
@@ -233,6 +248,7 @@ if [[ $mode == scale ]]; then
         sleep .1
     done
     check "$(sql -c "$streaming")" t
+    if $large_resource; then open_scale_window; fi
     job=$(sql -c "SELECT index_steward.queue_timescale_index('public.events',ARRAY['device','ts']::name[])")
     chain=$(sql -c "SELECT to_regclass('index_steward.steward_blocker_checks') IS NOT NULL")
     if [[ $chain == t && $size == smoke ]]; then
@@ -377,6 +393,7 @@ EOF
             test ! -S "$old_socket/.s.PGSQL.5432" || ! PGHOST="$old_socket" "$bin/pg_isready" >/dev/null
             "$bin/pg_ctl" -D "$standby" -w promote >/dev/null
             check "$(sql -c 'SELECT pg_is_in_recovery()')" f
+            open_scale_window
             validation_log="$tmp/standby.log"
         fi
         recover_wait=1800
