@@ -102,7 +102,15 @@ SQL
     worker "${services[@]}" "${limits[@]}" --cluster-daily-limit 8
     same "$(PGDATABASE=third sql -c "SELECT state||':'||(detail->'coverage'->>'indexed') FROM index_steward.jobs WHERE detail @> '{\"timescale\":true}' AND action='create'")" done:16
     same "$(pending first)" 1
-    worker "${services[@]}" "${limits[@]}" --cluster-daily-limit 8
+    PGDATABASE=third sql <<'SQL'
+SELECT index_steward.queue_timescale_index('public.measurement_ts',ARRAY['device','ts']::name[]);
+UPDATE index_steward.jobs SET reserved_stage='build',reserved_at=now(),reserved_seconds=30
+WHERE detail @> '{"timescale":true}' AND state='queued';
+SQL
+    worker "${services[@]}" "${limits[@]}" --cluster-daily-limit 9
     same "$(pending first)" 0
-    printf 'A fitting hypertable reservation used the shared DDL slot before ordinary work\n'
+    same "$(pending third)" 1
+    worker "${services[@]}" "${limits[@]}" --cluster-daily-limit 9
+    same "$(pending third)" 0
+    printf 'Fitting reservations and ordinary jobs shared the DDL slots after worker restart\n'
 fi

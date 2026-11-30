@@ -33,7 +33,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
 MAX_DDL_TIMEOUT_SECONDS = 43200
-VERSION = '4.7.0'
+VERSION = '4.8.0'
 
 
 class DatabaseError(RuntimeError):
@@ -2688,6 +2688,7 @@ class ClusterBudget:
         self.path = datadir / '.pg-index-steward-cluster.json'
         self.args = args
         self.cycle_claims = 0
+        self.reservation_services = set()
         self.last_blocker = None
         self.day = dt.datetime.fromtimestamp(identity['epoch'], dt.timezone.utc).date().isoformat()
         self.state = (json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists()
@@ -2755,6 +2756,7 @@ class ClusterBudget:
         self.cycle_claims += 1
         self.state['claims'] += 1
         self.state['last_service'] = db.cluster_service
+        self.state['last_claim_reserved'] = db.cluster_service in self.reservation_services
         self.persist()
 
 
@@ -2822,7 +2824,13 @@ def run_cluster(args):
                         continue
                     if priority is not None:
                         priorities[service] = priority
-                services.sort(key=lambda service: priorities.get(service, math.inf))
+                budget.reservation_services = set(priorities)
+                if budget.state.get('last_claim_reserved'):
+                    # Let ordinary work claim the next slot. If it cannot, the
+                    # reserved databases still have a chance to use the quota.
+                    services.sort(key=lambda service: (service in priorities, priorities.get(service, math.inf)))
+                else:
+                    services.sort(key=lambda service: priorities.get(service, math.inf))
             for service in services:
                 db, _ = connections[service]
                 db.cluster_budget, db.cluster_service = budget, service
