@@ -33,7 +33,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
 MAX_DDL_TIMEOUT_SECONDS = 43200
-VERSION = '4.6.0'
+VERSION = '4.7.0'
 
 
 class DatabaseError(RuntimeError):
@@ -720,8 +720,10 @@ def record_covering_predecessors(db, job, idx):
         WHERE new.indexrelid={idx['oid']} AND old.indexrelid<>new.indexrelid
           AND c.relam=(SELECT relam FROM pg_class WHERE oid=new.indexrelid)
           AND old.indisvalid AND old.indisready AND old.indislive AND NOT old.indisunique
-          AND old.indpred IS NULL AND old.indexprs IS NULL AND old.indnatts=old.indnkeyatts
+          AND old.indpred IS NULL AND old.indexprs IS NULL
           AND old.indnkeyatts<=new.indnkeyatts
+          AND NOT EXISTS (SELECT FROM generate_series(old.indnkeyatts,old.indnatts-1) AS p(pos)
+              WHERE NOT (old.indkey[p.pos]=ANY(new.indkey)))
           AND NOT EXISTS (SELECT FROM generate_series(0,old.indnkeyatts-1) AS p(pos)
               WHERE old.indkey[p.pos]<>new.indkey[p.pos] OR old.indclass[p.pos]<>new.indclass[p.pos]
                  OR old.indcollation[p.pos]<>new.indcollation[p.pos] OR old.indoption[p.pos]<>new.indoption[p.pos])
@@ -914,7 +916,8 @@ def recheck_blockers(db, cfg, policy):
     jobs = db.rows(f"""SELECT * FROM {SCHEMA}.jobs WHERE state='queued'
         AND reason IN ('55P03','long_transaction','replication_lag','disk_headroom',
                        'hypercore_catalog_changed','hypercore_worker_interrupted',
-                       'timescale_wal_headroom','timescale_retained_wal','timescale_budget_policy')
+                       'timescale_wal_headroom','timescale_retained_wal','timescale_budget_policy',
+                       'replacement_unverified','periodic_index_usage')
         AND next_attempt_at>clock_timestamp() AND NOT (detail @> '{{"advisory":true}}'::jsonb)
         AND (reason<>'timescale_budget_policy' OR (detail @> '{{"timescale":true}}'
               AND detail->'build_estimate'->>'policy_basis'
@@ -974,6 +977,10 @@ def recheck_blockers(db, cfg, policy):
             # Policy inputs changed. The normal dispatcher reruns the current
             # size, history, window, disk, WAL and replica checks before DDL.
             ready = bool(job['detail'].get('timescale'))
+        elif reason in ('replacement_unverified', 'periodic_index_usage'):
+            indexes = index_inventory(db, target, policy['idle_days'])
+            ready = bool(indexes and indexes[0]['fingerprint'] == job['signature']
+                         and retirement_hold(db, indexes[0]) != reason)
         elif reason == 'disk_headroom' and not job['detail'].get('partition'):
             inventory = timescale_inventory(db, job) if job['detail'].get('timescale') and timescale_supported(db) else None
             bytes_needed = job['detail'].get('active_chunk_bytes') or (inventory['bytes'] if inventory else db.one(f"""SELECT coalesce((SELECT
@@ -2334,8 +2341,7 @@ def create_index(db, job, cfg, remaining, policy):
                         ON CONFLICT (job_id) DO UPDATE SET index_oid=excluded.index_oid,
                             index_fingerprint=excluded.index_fingerprint,baseline=excluded.baseline,
                             observations='[]',state='observing',indexed_at=excluded.indexed_at,updated_at=clock_timestamp()""")
-        if detail.get('include'):
-            record_covering_predecessors(db, job, idx)
+        record_covering_predecessors(db, job, idx)
         update_job(db, job, 'done', 'Index valid; observing natural traffic')
     except DatabaseError as exc:
         idx = fetch_index(db, detail['schema'], detail['index'], tbl['oid'])

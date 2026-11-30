@@ -401,12 +401,13 @@ UPDATE index_steward.verdicts SET state='improved'
 INSERT INTO index_steward.index_use_history
 SELECT '',index_oid,fingerprint,reset_marker,now()-interval '61 days',90*86400
 FROM index_steward.index_usage WHERE index_oid='public.coverage_predecessor'::regclass;
-UPDATE index_steward.jobs SET next_attempt_at=now() WHERE action='drop' AND target='public.coverage_predecessor'::regclass;
 SQL
+        sleep 1.1
+        # The replacement holds the same job until the periodic-use check takes over.
         worker
         same "$(sql "SELECT reason FROM index_steward.jobs WHERE $predecessor")" periodic_index_usage
-        sql "UPDATE index_steward.index_use_history SET last_used_at=now()-interval '140 days';
-             UPDATE index_steward.jobs SET next_attempt_at=now() WHERE $predecessor" >/dev/null
+        sql "UPDATE index_steward.index_use_history SET last_used_at=now()-interval '140 days'" >/dev/null
+        sleep 1.1
         worker
         same "$(sql "SELECT state||':'||reason FROM index_steward.jobs WHERE $predecessor")" done:idle
     fi
