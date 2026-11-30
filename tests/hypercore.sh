@@ -272,6 +272,8 @@ feed_canary 1 3
 same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" observing
 feed_canary 2 .5 .5
 same "$(sql -c "SELECT state FROM index_steward.verdicts WHERE job_id=$auto_job")" observing
+sql -c "UPDATE index_steward.policy SET hypercore_min_batch_gain_percent=20"
+same "$(sql -c "SELECT detail->>'canary_observation_reason' FROM index_steward.jobs WHERE id=$auto_job")" benefit_or_cost_budget
 if [[ ${PGIS_HYPERCORE_CANARY_REGRESSION:-0} == 1 ]]; then
     feed_canary 4 .1 .1 .1
     worker
@@ -321,7 +323,9 @@ else
     worker
     for n in 2 3; do
         same "$(sql -c "SELECT reason||':'||(detail->>'last_observed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" "hypercore_observing:$n"
-        feed_canary 1 .5 .5 .5
+        feed_canary 1 .95 .95 .95
+        same "$(sql -c "SELECT reason||':'||(detail->>'canary_observation_reason') FROM index_steward.jobs WHERE id=$auto_job")" hypercore_observing:benefit_or_cost_budget
+        feed_canary 4 .4 .4 .4
         worker
     done
     same "$(sql -c "SELECT state||':'||jsonb_array_length(detail->'completed_chunks') FROM index_steward.jobs WHERE id=$auto_job")" done:3

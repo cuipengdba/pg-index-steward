@@ -33,7 +33,7 @@ KEY_TYPES = {16, 20, 21, 23, 25, 26, 700, 701, 1042, 1043, 1082, 1083,
 MIB = 1024 * 1024
 MIN_DDL_WINDOW_SECONDS = 30
 MAX_DDL_TIMEOUT_SECONDS = 43200
-VERSION = '4.4.0'
+VERSION = '4.5.0'
 
 
 class DatabaseError(RuntimeError):
@@ -2475,8 +2475,10 @@ def measure(db, deltas, policy):
             space_known = bytes_before is not None and bytes_before > 0 and bytes_after is not None
             over_space = space_known and bytes_after > bytes_before * (1 + growth_budget / 100)
             ready = len(results) == len(baseline)
-            sustained_regression = ready and (any(strong_regression) or over_space)
-            accepted = ready and space_known and not over_space and max(results) <= 1.05 and all(
+            sustained_regression = over_space or (ready and any(strong_regression))
+            min_gain = policy['hypercore_min_batch_gain_percent']
+            latency_limit = 1 - min_gain / 100 if min_gain else 1.05
+            accepted = ready and space_known and not sustained_regression and max(results) <= latency_limit and all(
                 item['mean_blocks_after'] <= item['mean_blocks_before'] * 1.10
                 and item['wal_bytes_per_call_after'] <= item['wal_bytes_per_call_before'] * 1.10
                 for item in comparison)
@@ -2495,7 +2497,13 @@ def measure(db, deltas, policy):
                     AND j.reason='hypercore_observing' THEN '-infinity'::timestamptz ELSE j.next_attempt_at END,
                 detail=detail||
                 jsonb_build_object('automatic_rollback_eligible',{literal(sustained_regression)},
-                    'canary_space_over_budget',{literal(over_space)})
+                    'canary_space_over_budget',{literal(over_space)},
+                    'canary_min_batch_gain_percent',{min_gain},
+                    'canary_observation_reason',CASE WHEN {literal(over_space)} THEN 'space_budget'
+                        WHEN {literal(sustained_regression)} THEN 'sustained_regression'
+                        WHEN {literal(not ready)} THEN 'samples_pending'
+                        WHEN {literal(not space_known)} THEN 'space_evidence_pending'
+                        WHEN {literal(accepted)} THEN 'accepted' ELSE 'benefit_or_cost_budget' END)
              FROM recorded WHERE j.id=recorded.job_id""")
             if state != 'observing':
                 batch_count = detail.get('last_observed_chunks', len(detail.get('completed_chunks', [])))
